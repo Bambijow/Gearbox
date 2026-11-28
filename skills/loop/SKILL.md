@@ -18,7 +18,7 @@ Use `.gearbox/config.md` when present. Default to `token_profile: efficient` and
 
 Before planning, run the spec clarification gate. Resolve facts from the repo first; make only low-risk reversible engineering assumptions. If material product/domain semantics remain unresolved, persist the compact question batch, set `BLOCKED` with `SPEC_BLOCKED`, and stop before model selection or worker dispatch.
 
-`--auto` authorizes ordinary engineering decisions inside the normalized scope, bypasses the human plan-approval checkpoint after the exact DAG/routing is persisted, and allows repair cycles to proceed without routine checkpoints. Without `--auto`, stop at `PLAN_APPROVAL_REQUIRED` before implementation/review dispatch. It never authorizes destructive production actions, secret access, merge, deploy, or invented product semantics.
+`--auto` authorizes ordinary engineering decisions inside the normalized scope, bypasses the human plan-approval checkpoint after the exact DAG/routing is persisted, and allows repair cycles to proceed without routine checkpoints. Without `--auto`, stop at `PLAN_APPROVAL_REQUIRED` before implementation/review dispatch. It never authorizes destructive production actions, secret access, merge, deploy, or invented product semantics. Even under `--auto`, if a material `needs-human` question or approval gate blocks progress, persist `SPEC_BLOCKED` or `HUMAN_INPUT_REQUIRED`, release the lock, and return the questions to the parent orchestrator so the human can answer and `/resume`.
 
 `--ship` authorizes commit, push, PR creation/update and PR comments only after the loop reaches PASS.
 

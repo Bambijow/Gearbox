@@ -150,6 +150,14 @@ When the user answers, persist answers, update the spec's decisions and acceptan
 
 `/resume` on a `SPEC_BLOCKED` run must surface the stored unanswered questions directly. If the user answers in that resumed conversation, write those answers to the clarification artifact/state before continuing. Already-resolved deductions and assumptions are reused.
 
+## Parent-orchestrator escalation
+
+When `/issue` or `/loop` runs non-interactively (including `--auto` or inside `/autopilot`) and hits unresolved `QUESTION` items or a required human approval checkpoint:
+
+1. Persist the blocker and questions (`run_state.py spec-block` with `spec-clarification.json`, or `run_state.py human-block`), release the run lock (`run_state.py unlock`), and stop cleanly without guessing or labelling `needs-human` on GitHub.
+2. Return the structured questions to the parent orchestrator (`autopilot.py` detects the blocked run state and escalates `stop: "needs_human"` with `pending_human`).
+3. The parent orchestrator asks the human, persists `.gearbox/runs/<run-id>/human-response.json` plus `spec-resolve` / `human-resolve`, and invokes `/gearbox:resume <run-id> --auto --ship --follow-pr` with the human's answers.
+
 ## Spec acceptance invariant
 
 A spec may contain documented low-risk assumptions, but it is not implementation-ready while any material QUESTION remains unresolved. `Open decisions` in a spec are therefore either:

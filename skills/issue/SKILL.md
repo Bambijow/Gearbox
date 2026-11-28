@@ -17,11 +17,11 @@ This is the GitHub-specific front door to the shared Gearbox engineering loop. R
 
 The active host (Gemini in Antigravity, Claude in Claude Code) schedules and adjudicates the run; the main thread is **not an implementation worker**. It must not author product code, tests, migrations, application config, public docs, or solution notes. Integration, verification, knowledge mutation and shipping are delegated to dedicated role agents. The plugin hook enforces this boundary during the command turn.
 
-`--auto` authorizes ordinary engineering decisions/repairs and bypasses human plan approval after the exact DAG/routing is persisted. Without it, stop at `PLAN_APPROVAL_REQUIRED` before implementation/review dispatch. It never authorizes destructive production actions, merge/deploy, secret access, irreversible data changes, or invented product semantics.
+`--auto` authorizes ordinary engineering decisions/repairs and bypasses plan approval after persisting the DAG/routing (without it, stop at `PLAN_APPROVAL_REQUIRED`). It never authorizes destructive production actions, merge/deploy, secret access, irreversible data changes, or invented product semantics. Even under `--auto` (or `/autopilot`), if any `needs-human` question or human approval blocks progress, persist it (`run_state.py spec-block` or `human-block`), run `run_state.py unlock`, and return the questions to the caller/parent orchestrator without guessing or labelling `needs-human` on GitHub.
 
-`--ship` authorizes commit, push, PR creation/update and PR comments only after the loop reaches PASS. `--ship` does not imply `--auto`; a non-auto ship run still pauses for plan approval.
+`--ship` authorizes commit, push, PR creation/update and PR comments only after PASS (does not imply `--auto`).
 
-Initialize persistent run state before shaping so a clarification blocker survives interruption. After the spec clarification gate resolves and the DAG is pre-flighted, initialize/refresh evidence, resolve model policy, and assign every task an engine, model, effort and risk class. In `hybrid`, also precompute its opposite-provider review route with `scripts/review_router.py` so a Claude task is reviewed by Gemini and a Gemini task is reviewed by Claude before integration. If no model policy is stored, ask which allowed strategy to use and offer to persist it. `--models ask` forces this prompt; other `--models` values override for the run.
+Initialize persistent run state before shaping so blockers survive interruption. After spec clarification resolves and DAG preflight passes, refresh evidence, resolve model policy (`--models ask` forces prompt; others override), and assign task engine/model/effort/risk plus opposite-provider `review_router.py` routes in `hybrid`.
 
 ## 1. GitHub intake
 

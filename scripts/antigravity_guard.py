@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shlex
 import sys
@@ -13,7 +14,7 @@ from pathlib import Path
 FRONT = {"issue", "loop", "flow", "resume", "continue-pr", "autopilot", "reverse"}
 MUTATIONS = {"write_to_file", "replace_file_content", "multi_replace_file_content"}
 READ = {"pwd", "ls", "rg", "grep", "head", "tail", "cat", "wc", "stat", "realpath"}
-SCRIPTS = {"run_state.py", "route_task.py", "gemini_worker.py", "claude_review_worker.py", "gemini_claude_router.py", "worktree_manager.py", "issue_preflight.py", "evidence.py", "child_jobs.py", "usage_ledger.py"}
+SCRIPTS = {"run_state.py", "route_task.py", "gemini_worker.py", "claude_review_worker.py", "gemini_claude_router.py", "worktree_manager.py", "issue_preflight.py", "evidence.py", "child_jobs.py", "usage_ledger.py", "autopilot.py"}
 
 
 def marker(event):
@@ -39,19 +40,20 @@ def shell_allowed(command):
     if any(c in command for c in ("\n", "\r", ";", "|", "<", ">", chr(96))) or "&&" in command or "$(" in command:
         return False
     try:
-        argv = shlex.split(command)
+        argv = shlex.split(command, posix=os.name != "nt")
     except ValueError:
         return False
     if not argv:
         return False
-    exe = Path(argv[0]).name
+    exe = Path(argv[0].strip('"\'')).name.lower()
     if exe in READ:
         return True
     if exe == "git":
         offset = 3 if len(argv) > 3 and argv[1] == "-C" else 1
         return len(argv) > offset and argv[offset] in {"status", "diff", "show", "log", "rev-parse", "ls-files", "merge-base", "cat-file", "diff-tree", "check-ignore"}
-    if exe in {"python", "python3"} and len(argv) > 1:
-        return "/scripts/" in argv[1].replace("\\", "/") and Path(argv[1]).name in SCRIPTS
+    if exe in {"python", "python3", "python.exe", "python3.exe"} and len(argv) > 1:
+        script = argv[1].strip('"\'').replace("\\", "/")
+        return "/scripts/" in script and Path(script).name in SCRIPTS
     return False
 
 
@@ -89,6 +91,8 @@ def self_test():
     assert front_door(event) == "issue"
     assert shell_allowed("git status")
     assert shell_allowed("python3 /plugin/scripts/gemini_worker.py --self-test")
+    assert shell_allowed("python3 /plugin/scripts/autopilot.py queue owner/repo")
+    assert shell_allowed("python /plugin/scripts/autopilot.py run owner/repo --resume-issue 2 --answer pk-cooldown=between-steps")
     for command in ("git add .", "rm -rf .", "python3 foo.py", "git status && touch a"):
         assert not shell_allowed(command)
     event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": "src/x"}}

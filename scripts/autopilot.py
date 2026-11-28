@@ -21,6 +21,7 @@ from typing import Callable
 
 NEEDS_HUMAN = "needs-human"
 PAUSE = "autopilot-pause"
+HUMAN_BLOCKER_CODES = {"SPEC_BLOCKED", "PLAN_APPROVAL_REQUIRED", "HUMAN_INPUT_REQUIRED", "UI_APPROVAL_REQUIRED"}
 DEFAULTS = {
     "base_branch": "main",
     "autopilot_label": "autopilot",
@@ -30,6 +31,7 @@ DEFAULTS = {
     "autopilot_deploy": "",
     "autopilot_permission_mode": "auto",
     "autopilot_check_timeout_min": "30",
+    "autopilot_escalate_questions": "true",
 }
 MAX_CONSECUTIVE_FAILURES = 3
 DEP_LINE = re.compile(r"(d[ée]pend|depends on|blocked by|requires)", re.I)
@@ -41,10 +43,33 @@ Runner = Callable[[list, Path, "float | None"], "tuple[int, str, str]"]
 
 def default_runner(args: list, cwd: Path, timeout: float | None = None) -> tuple[int, str, str]:
     try:
-        p = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        env = os.environ.copy()
+        if args and Path(str(args[0])).name.lower() in {"claude", "claude.exe"}:
+            env.setdefault("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0")
+        p = subprocess.run(
+            args, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+        )
         return p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired:
         return 124, "", f"timeout after {timeout}s"
+
+
+def _read_json(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def parse_deps(body: str | None) -> list[int]:
@@ -61,7 +86,7 @@ def load_config(repo: Path) -> dict[str, str]:
     cfg = dict(DEFAULTS)
     path = repo / ".gearbox" / "config.md"
     if path.exists():
-        for line in path.read_text(errors="replace").splitlines():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             m = re.match(r"^([a-z_]+):\s*(.*?)\s*$", line)
             if m and m.group(1) in cfg:
                 cfg[m.group(1)] = m.group(2).strip("'\"")
@@ -161,6 +186,182 @@ def merge_gate(repo: Path, pr: int, guarded: list[str], check_timeout: float,
     return {"status": "MERGED", "head": head}
 
 
+def read_human_handoff(repo: Path, issue_num: int, log_path: Path | None = None) -> dict | None:
+    """Return structured human-input handoff metadata if issue-<N> is paused waiting on a human."""
+    run_dir = repo / ".gearbox" / "runs" / f"issue-{issue_num}"
+    state_path = run_dir / "state.json"
+    clar_path = run_dir / "spec-clarification.json"
+    state = _read_json(state_path) or {}
+    clar = _read_json(clar_path) or {}
+    if not state and not clar:
+        return None
+    blocker = state.get("blocker") or {}
+    state_clar = state.get("clarification") or {}
+    human_input = state.get("human_input") or {}
+    hi_questions = human_input.get("questions") or []
+    clar_questions = (
+        (state_clar.get("questions") if state_clar.get("status") != "ANSWERED" else None)
+        or (clar.get("questions") if clar.get("status") != "ANSWERED" else None)
+        or []
+    )
+    if blocker.get("code") == "SPEC_BLOCKED":
+        questions = clar_questions or hi_questions
+    else:
+        questions = hi_questions or clar_questions
+    assumptions = state_clar.get("assumptions") or clar.get("assumptions") or []
+    status = state.get("status")
+    waiting = False
+    if status in {"BLOCKED", "AWAITING_APPROVAL"}:
+        if (
+            state_clar.get("status") == "NEEDS_INPUT"
+            or human_input.get("status") == "NEEDS_INPUT"
+            or bool(questions)
+            or blocker.get("code") in HUMAN_BLOCKER_CODES
+            or status == "AWAITING_APPROVAL"
+        ):
+            waiting = True
+    elif not state and clar.get("status") == "NEEDS_INPUT" and bool(questions):
+        waiting = True
+    if not waiting:
+        return None
+    summary = ""
+    if log_path and log_path.is_file():
+        summary = log_path.read_text(encoding="utf-8", errors="replace")[-4000:].strip()
+    return {
+        "issue": issue_num,
+        "run_id": state.get("run_id") or f"issue-{issue_num}",
+        "run_dir": str(run_dir),
+        "state_path": str(state_path) if state_path.is_file() else None,
+        "clarification_path": str(clar_path) if clar_path.is_file() else None,
+        "log_path": str(log_path) if (log_path and log_path.is_file()) else None,
+        "phase": state.get("phase"),
+        "status": status or ("BLOCKED" if clar else None),
+        "blocker": blocker or None,
+        "questions": questions,
+        "assumptions": assumptions,
+        "summary": summary,
+    }
+
+
+def format_questions_comment(handoff: dict) -> str:
+    """Format blocker details and questions for a GitHub issue comment."""
+    blocker = handoff.get("blocker") or {}
+    lines = [blocker.get("message") or blocker.get("code") or "Human input required."]
+    questions = handoff.get("questions") or []
+    if questions:
+        lines.append("")
+        for idx, q in enumerate(questions, 1):
+            qid = q.get("id") or f"q{idx}"
+            lines.append(f"{idx}. `{qid}`: {q.get('decision') or q.get('question') or ''}".rstrip())
+            for opt in q.get("options") or []:
+                lines.append(f"   - `{opt.get('id', '')}`: {opt.get('label', '')}".rstrip())
+    return "\n".join(lines)
+
+
+def parse_answer_args(raw_answers: list[str], answers_file: Path | None = None,
+                      response: str = "") -> tuple[dict[str, str], str]:
+    """Parse --answers-file and repeated --answer KEY=VALUE flags into (answers_dict, response_text)."""
+    answers: dict[str, str] = {}
+    file_response = ""
+    if answers_file:
+        data = json.loads(Path(answers_file).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise SystemExit(f"autopilot: answers file must be a JSON object: {answers_file}")
+        if "answers" in data and isinstance(data["answers"], dict):
+            answers.update({str(k): str(v) for k, v in data["answers"].items()})
+            if isinstance(data.get("response"), str):
+                file_response = data["response"]
+        else:
+            answers.update({str(k): str(v) for k, v in data.items()})
+    for item in raw_answers:
+        if "=" not in item:
+            raise SystemExit(f"autopilot: --answer must be KEY=VALUE (got {item!r})")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise SystemExit(f"autopilot: --answer key cannot be empty (got {item!r})")
+        answers[key] = value
+    combined_response = response.strip() or file_response.strip()
+    return answers, combined_response
+
+
+def apply_human_answers(repo: Path, issue_num: int, answers: dict[str, str],
+                        response: str = "", approve_plan: bool = False) -> Path:
+    """Persist human answers/response into issue-<N>'s run artifacts and clear the active blocker."""
+    run_dir = repo / ".gearbox" / "runs" / f"issue-{issue_num}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    response_path = run_dir / "human-response.json"
+    _write_json(response_path, {
+        "issue": issue_num,
+        "answers": answers,
+        "response": response,
+        "approve_plan": approve_plan,
+        "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+    clar_path = run_dir / "spec-clarification.json"
+    clar = _read_json(clar_path)
+    if clar is not None and answers:
+        clar_answers = dict(clar.get("answers") or {})
+        clar_answers.update(answers)
+        clar["answers"] = clar_answers
+        qids = {q.get("id") for q in clar.get("questions") or [] if isinstance(q, dict) and q.get("id")}
+        if qids <= set(clar_answers):
+            clar["status"] = "ANSWERED"
+        _write_json(clar_path, clar)
+    state_path = run_dir / "state.json"
+    state = _read_json(state_path)
+    if state is not None:
+        blocker_code = (state.get("blocker") or {}).get("code")
+        hi = state.get("human_input") or {}
+        if blocker_code == "SPEC_BLOCKED":
+            sc = state.setdefault("clarification", {"status": "UNSET", "round": 0, "questions": [], "answers": {}})
+            sc_answers = dict(sc.get("answers") or {})
+            sc_answers.update(answers)
+            sc["answers"] = sc_answers
+            qids = {q.get("id") for q in sc.get("questions") or [] if isinstance(q, dict) and q.get("id")}
+            if (qids and qids <= set(sc_answers)) or (not qids and (answers or response)):
+                sc["status"] = "ANSWERED"
+                state["blocker"] = None
+                state["status"] = "ACTIVE"
+                state["phase"] = "SPEC"
+                state["pending"] = []
+        elif blocker_code in {"HUMAN_INPUT_REQUIRED", "UI_APPROVAL_REQUIRED"} or hi.get("status") == "NEEDS_INPUT":
+            hi_answers = dict(hi.get("answers") or {})
+            hi_answers.update(answers)
+            hi["answers"] = hi_answers
+            hi["response"] = response or hi.get("response", "")
+            hi["status"] = "ANSWERED"
+            state["human_input"] = hi
+            state["blocker"] = None
+            state["status"] = "ACTIVE"
+            state["pending"] = [x for x in state.get("pending") or [] if not str(x).startswith("human:")]
+        state["updated_at"] = int(time.time())
+        _write_json(state_path, state)
+    (run_dir / ".lock").unlink(missing_ok=True)
+    return response_path
+
+
+def build_resume_prompt(issue_num: int, answers: dict[str, str],
+                        response: str = "", approve_plan: bool = False) -> str:
+    """Build the /gearbox:resume command prompt carrying the human's answers back into the child run."""
+    cmd = f"/gearbox:resume issue-{issue_num} --auto --ship --follow-pr"
+    if approve_plan:
+        cmd += " --approve-plan"
+    parts = [cmd]
+    if answers:
+        formatted = "\n".join(f"- {k}: {v}" for k, v in answers.items())
+        parts.append(f"Human answers:\n{formatted}")
+    if response:
+        parts.append(f"Human response:\n{response}")
+    parts.append(
+        "Incorporate these human answers into the spec/run state (already persisted in "
+        f".gearbox/runs/issue-{issue_num}/human-response.json), do not re-ask answered questions, "
+        "and continue through PR creation and shipping. If a later human approval or clarification "
+        "is required, persist the blocker/questions in state.json and stop cleanly."
+    )
+    return "\n\n".join(parts)
+
+
 class Autopilot:
     def __init__(self, repo: Path, cfg: dict[str, str], run: Runner = default_runner,
                  sleep: Callable[[float], None] = time.sleep, log_dir: Path | None = None):
@@ -170,6 +371,7 @@ class Autopilot:
         self.log_dir = log_dir or repo / ".gearbox" / "runs" / f"autopilot-{time.strftime('%Y%m%d-%H%M%S')}"
         self.events: list[dict] = []
         self.given_up: set[int] = set()  # issues/PRs flagged this run, never retried even if labelling failed
+        self.pending_human: dict | None = None
 
     def gh_json(self, *args: str) -> list | dict:
         code, out, err = self.run(["gh", *args], self.repo, 120)
@@ -193,7 +395,7 @@ class Autopilot:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         code, out, err = self.run(["claude", "-p", prompt, "--permission-mode", self.cfg["autopilot_permission_mode"]],
                                   self.repo, timeout)
-        (self.log_dir / f"{name}.log").write_text(out + ("\n--- stderr ---\n" + err if err else ""))
+        (self.log_dir / f"{name}.log").write_text(out + ("\n--- stderr ---\n" + err if err else ""), encoding="utf-8")
         return code
 
     def sync_base(self) -> None:
@@ -217,17 +419,64 @@ class Autopilot:
         self.sync_base()
         deploy = self.cfg["autopilot_deploy"]
         if deploy:
-            code, out, err = self.run(["sh", "-c", deploy], self.repo, 1800)
+            shell_cmd = ["sh", "-c", deploy] if (os.name != "nt" or shutil.which("sh")) else ["cmd", "/c", deploy]
+            code, out, err = self.run(shell_cmd, self.repo, 1800)
             self.note(event="deploy", ok=code == 0, output=(out or err).strip()[-500:])
         return True
 
-    def drain(self, max_merges: int, max_hours: float) -> str:
+    def _escalate_handoff(self, issue_num: int, title: str, handoff: dict) -> str:
+        handoff["title"] = title
+        self.pending_human = handoff
+        self.note(
+            event="needs_human",
+            issue=issue_num,
+            title=title,
+            blocker=handoff.get("blocker"),
+            questions=handoff.get("questions"),
+            run_dir=handoff.get("run_dir"),
+            log_path=handoff.get("log_path"),
+        )
+        return "needs_human"
+
+    def _handle_child_outcome(self, n: int, title: str, log_name: str, end: float, escalate: bool) -> tuple[str, bool]:
+        prs = self.gh_json("pr", "list", "--state", "open", "--json", "number,labels,closingIssuesReferences")
+        pr = next((p for p in prs if n in closing_numbers(p)), None)
+        if pr:
+            ok = self.finish_pr(pr["number"], n, end - time.monotonic())
+            return ("merged" if ok else "failed"), ok
+        handoff = read_human_handoff(self.repo, n, self.log_dir / f"{log_name}.log")
+        if handoff and escalate:
+            self._escalate_handoff(n, title, handoff)
+            return "escalate", False
+        self.sync_base()
+        if handoff:
+            self.flag(n, "issue", format_questions_comment(handoff))
+            self.note(
+                event="blocked",
+                issue=n,
+                reason=(handoff.get("blocker") or {}).get("code") or "needs_human",
+                questions=handoff.get("questions"),
+            )
+            return "blocked", False
+        self.flag(n, "issue", f"the Gearbox run produced no open PR closing #{n}; see {self.log_dir}/{log_name}.log")
+        self.note(event="blocked", issue=n, reason="no PR")
+        return "blocked", False
+
+    def drain(self, max_merges: int, max_hours: float, *, resume_issue: int | None = None,
+              answers: dict[str, str] | None = None, response: str = "",
+              approve_plan: bool = False, escalate_questions: bool | None = None) -> str:
+        escalate = (
+            escalate_questions
+            if escalate_questions is not None
+            else self.cfg.get("autopilot_escalate_questions", "true").lower() not in {"0", "false", "no", "off"}
+        )
         code, out, _ = self.run(["git", "status", "--porcelain", "--untracked-files=no"], self.repo, 60)
         if code or out.strip():
             return "dirty working tree: commit or stash local changes first"
         for name, color in ((NEEDS_HUMAN, "D93F0B"), (PAUSE, "FBCA04"), (self.label, "2347D8")):
             self.run(["gh", "label", "create", name, "--color", color], self.repo, 60)  # fails harmlessly if it exists
-        self.sync_base()
+        if resume_issue is None:
+            self.sync_base()
         end = time.monotonic() + max_hours * 3600
         merged = failures = 0
         while True:
@@ -242,6 +491,21 @@ class Autopilot:
                                   "--json", "number,title,state,labels,body")
             if any(i["state"] == "OPEN" and PAUSE in labels_of(i) for i in issues):
                 return "paused by an open autopilot-pause issue"
+            if resume_issue is not None:
+                n = resume_issue
+                resume_issue = None
+                target_issue = next((i for i in issues if i["number"] == n), None)
+                title = target_issue["title"] if target_issue else f"Issue #{n}"
+                if answers or response or approve_plan:
+                    apply_human_answers(self.repo, n, answers or {}, response, approve_plan)
+                self.run(["gh", "issue", "edit", str(n), "--remove-label", NEEDS_HUMAN], self.repo, 60)
+                self.note(event="resume", issue=n, title=title)
+                self.child(build_resume_prompt(n, answers or {}, response, approve_plan), f"issue-{n}-resume", remaining)
+                outcome, ok = self._handle_child_outcome(n, title, f"issue-{n}-resume", end, escalate)
+                if outcome == "escalate":
+                    return "needs_human"
+                merged, failures = (merged + 1, 0) if ok else (merged, failures + 1)
+                continue
             prs = self.gh_json("pr", "list", "--state", "open", "--json", "number,labels,closingIssuesReferences")
             prs = [p for p in prs if p["number"] not in self.given_up]
             left = [i["number"] for i in issues if i["state"] == "OPEN" and self.label in labels_of(i)]
@@ -253,19 +517,18 @@ class Autopilot:
                 continue
             issue = next_ready(issues, prs, self.label)
             if not issue:
+                if left and escalate:
+                    for open_issue in sorted((i for i in issues if i["state"] == "OPEN" and self.label in labels_of(i)), key=lambda i: i["number"]):
+                        handoff = read_human_handoff(self.repo, open_issue["number"])
+                        if handoff:
+                            return self._escalate_handoff(open_issue["number"], open_issue["title"], handoff)
                 return f"backlog blocked, waiting on a human: {left}" if left else "backlog empty"
             n = issue["number"]
             self.note(event="start", issue=n, title=issue["title"])
             self.child(f"/gearbox:issue {n} --auto --ship --follow-pr", f"issue-{n}", remaining)
-            self.sync_base()
-            prs = self.gh_json("pr", "list", "--state", "open", "--json", "number,labels,closingIssuesReferences")
-            pr = next((p for p in prs if n in closing_numbers(p)), None)
-            if not pr:
-                self.flag(n, "issue", f"the Gearbox run produced no open PR closing #{n}; see {self.log_dir}/issue-{n}.log")
-                self.note(event="blocked", issue=n, reason="no PR")
-                failures += 1
-                continue
-            ok = self.finish_pr(pr["number"], n, end - time.monotonic())
+            outcome, ok = self._handle_child_outcome(n, issue["title"], f"issue-{n}", end, escalate)
+            if outcome == "escalate":
+                return "needs_human"
             merged, failures = (merged + 1, 0) if ok else (merged, failures + 1)
 
 
@@ -276,9 +539,9 @@ def acquire_lock(repo: Path) -> Path | None:
         try:
             os.kill(int(lock.read_text().strip()), 0)
             return None  # a live autopilot already owns this repository
-        except (ValueError, ProcessLookupError, PermissionError):
+        except (ValueError, OSError):
             pass  # stale lock from a dead process
-    lock.write_text(str(os.getpid()))
+    lock.write_text(str(os.getpid()), encoding="utf-8")
     return lock
 
 
@@ -289,10 +552,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workspace", default="~/gearbox-autopilot", help="where owner/name targets are cloned")
     p.add_argument("--max-merges", type=int)
     p.add_argument("--max-hours", type=float)
+    p.add_argument("--no-escalate", action="store_true", help="flag needs-human on GitHub instead of pausing for orchestrator answers")
+    p.add_argument("--resume-issue", type=int, help="resume a paused issue run with human answers before draining the queue")
+    p.add_argument("--answer", action="append", default=[], help="human answer in KEY=VALUE form (repeatable)")
+    p.add_argument("--response", default="", help="free-form human response or decision text for --resume-issue")
+    p.add_argument("--answers-file", type=Path, help="JSON file containing human answers for --resume-issue")
+    p.add_argument("--approve-plan", action="store_true", help="approve a pending plan/checkpoint when resuming")
     a = p.parse_args(argv)
     if not shutil.which("claude") or default_runner(["gh", "auth", "status"], Path.cwd(), 30)[0]:
         print(json.dumps({"stop": "preflight failed: `claude` must be on PATH and `gh auth status` must succeed"}))
         return 1
+    answers, response = parse_answer_args(a.answer, a.answers_file, a.response)
     repo = resolve_target(a.target, Path(a.workspace))
     cfg = load_config(repo)
     pilot = Autopilot(repo, cfg)
@@ -310,13 +580,25 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"stop": "another autopilot run holds the lock", "repo": str(repo)}))
         return 1
     try:
-        stop = pilot.drain(a.max_merges or int(cfg["autopilot_max_merges"]), a.max_hours or float(cfg["autopilot_max_hours"]))
+        stop = pilot.drain(
+            a.max_merges or int(cfg["autopilot_max_merges"]),
+            a.max_hours or float(cfg["autopilot_max_hours"]),
+            resume_issue=a.resume_issue,
+            answers=answers,
+            response=response,
+            approve_plan=a.approve_plan,
+            escalate_questions=False if a.no_escalate else None,
+        )
     finally:
         lock.unlink(missing_ok=True)
     pilot.log_dir.mkdir(parents=True, exist_ok=True)
-    report = {"repo": str(repo), "stop": stop, "events": pilot.events}
-    (pilot.log_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2))
-    print(json.dumps({"stop": stop, "report": str(pilot.log_dir / "report.json")}, ensure_ascii=False))
+    report: dict = {"repo": str(repo), "stop": stop, "events": pilot.events}
+    summary: dict = {"stop": stop, "report": str(pilot.log_dir / "report.json")}
+    if pilot.pending_human is not None:
+        report["pending_human"] = pilot.pending_human
+        summary["pending_human"] = pilot.pending_human
+    (pilot.log_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(summary, ensure_ascii=False))
     return 0
 
 

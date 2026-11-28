@@ -24,11 +24,11 @@ DEFAULT_BUDGETS={
     "max_reported_cost_usd":None,
 }
 
-def load(p): return json.loads(p.read_text()) if p.exists() else None
+def load(p): return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 def save(p,d):
     p.parent.mkdir(parents=True,exist_ok=True)
     tmp=p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d,indent=2,sort_keys=True)+"\n")
+    tmp.write_text(json.dumps(d,indent=2,sort_keys=True)+"\n",encoding="utf-8")
     os.replace(tmp,p)
 def state_path(run): return Path(run)/"state.json"
 def die(msg,code=2):
@@ -54,6 +54,13 @@ def normalize(d):
         d["schema_version"]=SCHEMA_VERSION; changed=True
     if "clarification" not in d:
         d["clarification"]={"status":"UNSET","round":0,"questions":[],"answers":{}}; changed=True
+    hi_defaults={"status":"UNSET","code":None,"message":None,"questions":[],"answers":{},"response":""}
+    if "human_input" not in d:
+        d["human_input"]=hi_defaults.copy(); changed=True
+    else:
+        for k,v in hi_defaults.items():
+            if k not in d["human_input"]:
+                d["human_input"][k]=v; changed=True
     if "plan_approval" not in d:
         beyond_plan=d.get("phase") in {"IMPLEMENT","INTEGRATE","SIMPLIFY","REVIEW","VERIFY","LEARN","SHIP","POST_PR","DONE"} or bool(d.get("github",{}).get("pr"))
         d["plan_approval"]=default_plan_approval(required=not beyond_plan)
@@ -132,6 +139,7 @@ def init(run,run_id):
         "runtime_plans":{"scheduler":None,"verification":None,"coverage":None,"probe":None,"review":None,"quality_depth":None,"readonly_packs":None,"precompute":None,"repo_facts":None,"routing_advice":{}},
         "cache":{"hits":0,"misses":0,"items":[]},
         "clarification":{"status":"UNSET","round":0,"questions":[],"answers":{}},
+        "human_input":{"status":"UNSET","code":None,"message":None,"questions":[],"answers":{},"response":""},
         "plan_approval":default_plan_approval(required=True),
         "blocker":None,
         "issue_preflight":None,
@@ -143,7 +151,7 @@ def init(run,run_id):
     return d
 
 def read_json_file(path):
-    try: return json.loads(Path(path).read_text())
+    try: return json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception as e: die(f"cannot read JSON file {path}: {e}")
 
 def plan_file(path_value):
@@ -251,6 +259,37 @@ def approve_plan(d,approved_by="user"):
     d["phase"]="IMPLEMENT"
     return pa
 
+def human_block(d, code, message, questions=None):
+    qlist=list(questions or [])
+    d["status"]="BLOCKED"
+    d["blocker"]={"code":code,"message":message}
+    d["human_input"]={
+        "status":"NEEDS_INPUT",
+        "code":code,
+        "message":message,
+        "questions":qlist,
+        "answers":{},
+        "response":"",
+    }
+    d["pending"]=[f"human:{q.get('id','unknown')}" for q in qlist] if qlist else [f"human:{code.lower()}"]
+    return d["human_input"]
+
+def human_resolve(d, answers=None, response=""):
+    hi=d.setdefault("human_input",{"status":"UNSET","code":None,"message":None,"questions":[],"answers":{},"response":""})
+    if d.get("status") not in {"BLOCKED","AWAITING_APPROVAL"} and hi.get("status")!="NEEDS_INPUT":
+        die("run is not waiting for human input")
+    merged=dict(hi.get("answers") or {})
+    if answers:
+        merged.update(answers)
+    hi["answers"]=merged
+    hi["response"]=response or hi.get("response","")
+    hi["status"]="ANSWERED"
+    d["human_input"]=hi
+    d["blocker"]=None
+    d["status"]="ACTIVE"
+    d["pending"]=[x for x in d.get("pending",[]) if not str(x).startswith("human:")]
+    return hi
+
 def self_test():
     with tempfile.TemporaryDirectory() as td:
         root=Path(td)
@@ -259,6 +298,7 @@ def self_test():
         plan.write_text("tasks: [A]\n",encoding="utf-8")
         d=init(run,"test")
         assert d["plan_approval"]["required"] is True
+        assert d["human_input"]["status"]=="UNSET"
         assert d["quality"]["profile"]=="standard" and d["quality"]["gate_results"]=={}
         assert d["context_packets"]=={}
         assert d["runtime_plans"]["scheduler"] is None and d["runtime_plans"]["review"] is None and d["runtime_plans"]["precompute"] is None and d["cache"]["hits"]==0
@@ -278,6 +318,13 @@ def self_test():
         set_plan_approval(d,str(plan),auto=True)
         assert d["plan_approval"]["status"]=="AUTO_APPROVED"
         assert plan_gate_problem(d) is None
+        human_block(d,"UI_APPROVAL_REQUIRED","Approve screen mockups",[{"id":"mockup-ok","decision":"Approve UI?"}])
+        assert d["status"]=="BLOCKED" and d["blocker"]["code"]=="UI_APPROVAL_REQUIRED"
+        assert d["human_input"]["status"]=="NEEDS_INPUT" and d["pending"]==["human:mockup-ok"]
+        human_resolve(d,{"mockup-ok":"yes"},"Looks good")
+        assert d["status"]=="ACTIVE" and d["blocker"] is None
+        assert d["human_input"]["status"]=="ANSWERED" and d["human_input"]["answers"]=={"mockup-ok":"yes"}
+        assert d["human_input"]["response"]=="Looks good" and d["pending"]==[]
     print("PASS: run-state plan approval self-test")
     return 0
 
@@ -294,6 +341,8 @@ def main():
     a=sp.add_parser("cleanup-worktrees"); a.add_argument("--run-dir",required=True); a.add_argument("--repo",default=".")
     a=sp.add_parser("spec-block"); a.add_argument("--run-dir",required=True); a.add_argument("--clarification-file",required=True); a.add_argument("--message",default="Material product decisions are required before planning")
     a=sp.add_parser("spec-resolve"); a.add_argument("--run-dir",required=True); a.add_argument("--answers-file",required=True)
+    a=sp.add_parser("human-block"); a.add_argument("--run-dir",required=True); a.add_argument("--code",default="HUMAN_INPUT_REQUIRED"); a.add_argument("--message",required=True); a.add_argument("--questions-file")
+    a=sp.add_parser("human-resolve"); a.add_argument("--run-dir",required=True); a.add_argument("--answers-file"); a.add_argument("--response",default="")
     a=sp.add_parser("issue-preflight"); a.add_argument("--run-dir",required=True); a.add_argument("--report",required=True)
     a=sp.add_parser("plan-await"); a.add_argument("--run-dir",required=True); a.add_argument("--plan",required=True); a.add_argument("--auto",action="store_true")
     a=sp.add_parser("plan-approve"); a.add_argument("--run-dir",required=True); a.add_argument("--approved-by",default="user")
@@ -384,6 +433,27 @@ def main():
             die(f"missing answers for: {missing}")
         current["answers"]=answers; current["status"]="ANSWERED"
         d["clarification"]=current; d["blocker"]=None; d["status"]="ACTIVE"; d["phase"]="SPEC"; d["pending"]=[]
+
+    elif args.cmd=="human-block":
+        questions=[]
+        if args.questions_file:
+            raw=read_json_file(args.questions_file)
+            questions=raw if isinstance(raw,list) else raw.get("questions",[]) if isinstance(raw,dict) else []
+        human_block(d,args.code,args.message,questions)
+
+    elif args.cmd=="human-resolve":
+        answers={}
+        response=args.response
+        if args.answers_file:
+            raw=read_json_file(args.answers_file)
+            if isinstance(raw,dict):
+                if isinstance(raw.get("answers"),dict):
+                    answers=raw["answers"]
+                    if not response and isinstance(raw.get("response"),str):
+                        response=raw["response"]
+                else:
+                    answers=raw
+        human_resolve(d,answers,response)
 
     elif args.cmd=="issue-preflight":
         report=read_json_file(args.report)

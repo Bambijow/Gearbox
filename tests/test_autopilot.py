@@ -19,15 +19,18 @@ def pr(n, closes=(), labels=()):
 class FakeGitHub:
     """Just enough of gh/git/claude for the autopilot loop; `claude` opens a PR closing the issue unless told not to."""
 
-    def __init__(self, issues, prs=(), checks=("pass",), files=("src/a.ts",), child_opens_pr=True):
+    def __init__(self, issues, prs=(), checks=("pass",), files=("src/a.ts",), child_opens_pr=True, on_claude=None):
         self.issues, self.prs = list(issues), list(prs)
         self.checks, self.files, self.child_opens_pr = list(checks), list(files), child_opens_pr
+        self.on_claude = on_claude
         self.calls: list[list[str]] = []
         self.next_pr = 100
 
     def __call__(self, args, cwd, timeout=None):
         self.calls.append(list(args))
         if args[0] == "claude":
+            if self.on_claude is not None:
+                return self.on_claude(self, args, cwd, timeout)
             n = int(args[2].split()[1]) if args[2].startswith("/gearbox:issue") else None
             if n and self.child_opens_pr:
                 self.prs.append(pr(self.next_pr, closes=[n]))
@@ -53,9 +56,15 @@ class FakeGitHub:
             return 0, "", ""
         if args[:2] == ["gh", "issue"] or args[:2] == ["gh", "pr"]:
             if args[2] == "edit":
-                for i in self.issues if args[1] == "issue" else self.prs:
-                    if i["number"] == int(args[3]):
-                        i["labels"].append({"name": ap.NEEDS_HUMAN})
+                for item in self.issues if args[1] == "issue" else self.prs:
+                    if item["number"] == int(args[3]):
+                        if "--remove-label" in args:
+                            lbl = args[args.index("--remove-label") + 1]
+                            item["labels"] = [l for l in item["labels"] if l["name"] != lbl]
+                        else:
+                            lbl = args[args.index("--add-label") + 1] if "--add-label" in args else ap.NEEDS_HUMAN
+                            if lbl not in {l["name"] for l in item["labels"]}:
+                                item["labels"].append({"name": lbl})
             return 0, "", ""
         return 0, "", ""  # git, sh
 
@@ -178,6 +187,161 @@ class DrainTests(unittest.TestCase):
         gh = FakeGitHub([issue(1), issue(2)])
         self.assertEqual(self.pilot(gh).drain(max_merges=1, max_hours=1), "merge budget reached")
         self.assertEqual(len(gh.merges()), 1)
+
+
+def _write_spec_blocked(repo: Path, issue_num: int, questions: list[dict]) -> Path:
+    run_dir = repo / ".gearbox" / "runs" / f"issue-{issue_num}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    clar = {"status": "NEEDS_INPUT", "round": 1, "questions": questions, "answers": {}, "assumptions": []}
+    state = {
+        "run_id": f"issue-{issue_num}",
+        "status": "BLOCKED",
+        "phase": "SPEC",
+        "blocker": {"code": "SPEC_BLOCKED", "message": "Need product decision"},
+        "clarification": clar,
+        "pending": [f"clarification:{q['id']}" for q in questions],
+    }
+    (run_dir / "spec-clarification.json").write_text(json.dumps(clar), encoding="utf-8")
+    (run_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    return run_dir
+
+
+class EscalationTests(unittest.TestCase):
+    def pilot(self, gh):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return ap.Autopilot(Path(tmp.name), dict(ap.DEFAULTS), gh, lambda s: None, Path(tmp.name) / "logs")
+
+    def test_spec_blocked_child_escalates_without_labelling_or_merging(self):
+        questions = [{"id": "pk-cooldown", "decision": "Cooldown origin?", "options": [{"id": "a", "label": "Creation"}]}]
+
+        def on_claude(gh, args, cwd, timeout):
+            _write_spec_blocked(cwd, 1, questions)
+            return 0, "Need answer for pk-cooldown", ""
+
+        gh = FakeGitHub([issue(1), issue(2, body="Dépend de #1")], on_claude=on_claude)
+        pilot = self.pilot(gh)
+        stop = pilot.drain(max_merges=10, max_hours=1)
+        self.assertEqual(stop, "needs_human")
+        self.assertIsNotNone(pilot.pending_human)
+        self.assertEqual(pilot.pending_human["issue"], 1)
+        self.assertEqual(pilot.pending_human["questions"], questions)
+        self.assertNotIn(ap.NEEDS_HUMAN, ap.labels_of(gh.issues[0]))
+        self.assertEqual(gh.merges(), [])
+
+    def test_human_input_and_awaiting_approval_escalate(self):
+        for status, blocker, hi in (
+            ("BLOCKED", {"code": "HUMAN_INPUT_REQUIRED", "message": "Approve UI"}, {"status": "NEEDS_INPUT", "questions": [{"id": "ui", "decision": "OK?"}]}),
+            ("AWAITING_APPROVAL", {"code": "PLAN_APPROVAL_REQUIRED", "message": "Approve plan"}, {"status": "UNSET", "questions": []}),
+        ):
+            def on_claude(gh, args, cwd, timeout, _s=status, _b=blocker, _h=hi):
+                run_dir = cwd / ".gearbox" / "runs" / "issue-1"
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / "state.json").write_text(json.dumps({
+                    "run_id": "issue-1", "status": _s, "phase": "SPEC", "blocker": _b, "human_input": _h,
+                }), encoding="utf-8")
+                return 0, "waiting", ""
+
+            gh = FakeGitHub([issue(1)], on_claude=on_claude)
+            pilot = self.pilot(gh)
+            self.assertEqual(pilot.drain(max_merges=10, max_hours=1), "needs_human")
+            self.assertEqual(pilot.pending_human["blocker"]["code"], blocker["code"])
+
+    def test_resume_issue_applies_answers_merges_and_continues_queue(self):
+        questions = [{"id": "pk-cooldown", "decision": "Cooldown origin?"}]
+
+        def on_claude(gh, args, cwd, timeout):
+            prompt = args[2]
+            if prompt.startswith("/gearbox:issue 1 "):
+                _write_spec_blocked(cwd, 1, questions)
+                return 0, "SPEC_BLOCKED", ""
+            if prompt.startswith("/gearbox:resume issue-1 "):
+                resp = json.loads((cwd / ".gearbox" / "runs" / "issue-1" / "human-response.json").read_text(encoding="utf-8"))
+                self.assertEqual(resp["answers"], {"pk-cooldown": "between-steps"})
+                gh.prs.append(pr(gh.next_pr, closes=[1]))
+                gh.next_pr += 1
+                return 0, "resumed and shipped", ""
+            if prompt.startswith("/gearbox:issue 2 "):
+                gh.prs.append(pr(gh.next_pr, closes=[2]))
+                gh.next_pr += 1
+                return 0, "done 2", ""
+            return 0, "", ""
+
+        gh = FakeGitHub([issue(1, labels=("autopilot", "needs-human")), issue(2, body="Dépend de #1")], on_claude=on_claude)
+        pilot = self.pilot(gh)
+        _write_spec_blocked(pilot.repo, 1, questions)
+        (pilot.repo / ".gearbox" / "runs" / "issue-1" / ".lock").write_text("{}", encoding="utf-8")
+
+        stop = pilot.drain(max_merges=10, max_hours=1, resume_issue=1, answers={"pk-cooldown": "between-steps"})
+        self.assertEqual(stop, "backlog empty")
+        self.assertEqual(len(gh.merges()), 2)
+        self.assertNotIn(ap.NEEDS_HUMAN, ap.labels_of(gh.issues[0]))
+        state = json.loads((pilot.repo / ".gearbox" / "runs" / "issue-1" / "state.json").read_text(encoding="utf-8"))
+        clar = json.loads((pilot.repo / ".gearbox" / "runs" / "issue-1" / "spec-clarification.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "ACTIVE")
+        self.assertEqual(state["clarification"]["status"], "ANSWERED")
+        self.assertIsNone(state["blocker"])
+        self.assertEqual(clar["status"], "ANSWERED")
+        self.assertFalse((pilot.repo / ".gearbox" / "runs" / "issue-1" / ".lock").exists())
+
+    def test_resumed_run_hitting_second_checkpoint_escalates_again(self):
+        questions = [{"id": "pk-cooldown", "decision": "Cooldown origin?"}]
+
+        def on_claude(gh, args, cwd, timeout):
+            run_dir = cwd / ".gearbox" / "runs" / "issue-1"
+            (run_dir / "state.json").write_text(json.dumps({
+                "run_id": "issue-1",
+                "status": "BLOCKED",
+                "phase": "IMPLEMENT",
+                "blocker": {"code": "UI_APPROVAL_REQUIRED", "message": "Approve mockups"},
+                "human_input": {"status": "NEEDS_INPUT", "questions": [{"id": "mockup", "decision": "Approve 4 screens?"}]},
+            }), encoding="utf-8")
+            return 0, "Need mockup approval", ""
+
+        gh = FakeGitHub([issue(1)], on_claude=on_claude)
+        pilot = self.pilot(gh)
+        _write_spec_blocked(pilot.repo, 1, questions)
+        stop = pilot.drain(max_merges=10, max_hours=1, resume_issue=1, answers={"pk-cooldown": "between-steps"})
+        self.assertEqual(stop, "needs_human")
+        self.assertEqual(pilot.pending_human["blocker"]["code"], "UI_APPROVAL_REQUIRED")
+        self.assertEqual(pilot.pending_human["questions"][0]["id"], "mockup")
+
+    def test_no_escalate_flags_github_with_questions_and_continues(self):
+        questions = [{"id": "pk-cooldown", "decision": "Cooldown origin?", "options": [{"id": "a", "label": "Creation"}]}]
+
+        def on_claude(gh, args, cwd, timeout):
+            if args[2].startswith("/gearbox:issue 1 "):
+                _write_spec_blocked(cwd, 1, questions)
+                return 0, "SPEC_BLOCKED", ""
+            gh.prs.append(pr(gh.next_pr, closes=[2]))
+            gh.next_pr += 1
+            return 0, "done", ""
+
+        gh = FakeGitHub([issue(1), issue(2)], on_claude=on_claude)
+        pilot = self.pilot(gh)
+        stop = pilot.drain(max_merges=10, max_hours=1, escalate_questions=False)
+        self.assertTrue(stop.startswith("backlog blocked"), stop)
+        self.assertIn(ap.NEEDS_HUMAN, ap.labels_of(gh.issues[0]))
+        self.assertEqual(len(gh.merges()), 1)
+        comments = [c for c in gh.calls if c[:3] == ["gh", "issue", "comment"]]
+        self.assertTrue(any("pk-cooldown" in c[c.index("--body") + 1] for c in comments))
+
+    def test_existing_local_spec_blocked_escalates_without_launching_child(self):
+        gh = FakeGitHub([issue(1, labels=("autopilot", "needs-human")), issue(2, body="Dépend de #1")])
+        pilot = self.pilot(gh)
+        _write_spec_blocked(pilot.repo, 1, [{"id": "pk-cooldown", "decision": "Cooldown?"}])
+        stop = pilot.drain(max_merges=10, max_hours=1)
+        self.assertEqual(stop, "needs_human")
+        self.assertEqual(pilot.pending_human["issue"], 1)
+        self.assertFalse(any(c[0] == "claude" for c in gh.calls))
+
+    def test_parse_answer_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            af = Path(td) / "answers.json"
+            af.write_text(json.dumps({"answers": {"q1": "from-file"}, "response": "file note"}), encoding="utf-8")
+            ans, resp = ap.parse_answer_args(["q2=a=b=c"], af, "")
+            self.assertEqual(ans, {"q1": "from-file", "q2": "a=b=c"})
+            self.assertEqual(resp, "file note")
 
 
 if __name__ == "__main__":
