@@ -268,6 +268,8 @@ Pass the concrete router-selected model and effort to `scripts/gemini_worker.py`
 
 If a configured Gemini slot is unavailable, do not silently invoke Gemini with its default model when `allow_gemini_default_model: false`. In `hybrid`, fall back to the corresponding Claude route and record the fallback. In `gemini-heavy`, block and request a valid model mapping.
 
+On Windows hosts where `agy --sandbox` prevents shell or Docker verification (`exit -1073741502`), implementation dispatches may pass `--no-sandbox` (retaining isolated git worktree + strict owned-path enforcement) and `--mode accept-edits` or `--mode default`.
+
 ## Telemetry economic tie-breaker
 
 For **unregistered generic tasks only**, after capability/risk/model-policy eligibility is known, Gearbox may query `scripts/routing_advisor.py` for repeated measured history of the same task kind.
