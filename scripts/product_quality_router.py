@@ -6,8 +6,15 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+try:
+    from . import agy_models
+except ImportError:
+    import agy_models
+
 ROOT=Path(__file__).resolve().parents[1]
 REGISTRY=ROOT/"orchestration-registry.json"
+TECH_QUALITY_KINDS={"a11y-audit","visual-regression","content-design","experience-perf","design-system"}
+CREATIVE_QUALITY_KINDS={"art-direction","audio-design","level-design"}
 
 @dataclass
 class Route:
@@ -68,12 +75,45 @@ GEMINI_HEAVY_OVERRIDES = {
 }
 
 
-def route(task_kind:str, policy:str="hybrid")->Route:
+def route(task_kind:str, policy:str="hybrid", token_profile:str="efficient")->Route:
     routes=_routes()
     if task_kind not in routes:
         raise SystemExit(f"unknown product-quality task kind: {task_kind}")
+    tp=agy_models.normalize_token_profile(token_profile)
     cfg=dict(routes[task_kind])
-    if policy=="gemini-heavy" and task_kind in GEMINI_HEAVY_OVERRIDES:
+    if tp=="low":
+        has_exec=bool(cfg.get("executor_engine"))
+        if task_kind in TECH_QUALITY_KINDS:
+            if policy in {"gemini-heavy","gemini-only"}:
+                owner_engine,owner_model="gemini","gemini-4-neon-medium"
+            else:
+                owner_engine,owner_model="claude","sonnet"
+            cfg={
+                "owner_engine":owner_engine,
+                "owner_model":owner_model,
+                "owner_effort":"medium",
+                "executor_engine":"gemini" if has_exec else None,
+                "executor_model":"gemini-4-neon-medium" if has_exec else None,
+                "executor_effort":"medium" if has_exec else None,
+                "reviewer_engine":None,
+                "reviewer_model":None,
+                "reviewer_effort":None,
+            }
+        elif task_kind in CREATIVE_QUALITY_KINDS:
+            owner_engine="gemini" if policy=="gemini-only" else "claude"
+            owner_model="gemini-4-neon-high" if policy=="gemini-only" else "sonnet"
+            cfg={
+                "owner_engine":owner_engine,
+                "owner_model":owner_model,
+                "owner_effort":"high",
+                "executor_engine":"gemini" if has_exec else None,
+                "executor_model":"gemini-4-neon-medium" if has_exec else None,
+                "executor_effort":"medium" if has_exec else None,
+                "reviewer_engine":"gemini",
+                "reviewer_model":"gemini-4-neon-medium",
+                "reviewer_effort":"medium",
+            }
+    elif policy=="gemini-heavy" and task_kind in GEMINI_HEAVY_OVERRIDES:
         cfg=dict(GEMINI_HEAVY_OVERRIDES[task_kind])
     elif policy=="gemini-only":
         base=dict(GEMINI_HEAVY_OVERRIDES.get(task_kind, cfg))
@@ -94,7 +134,9 @@ def route(task_kind:str, policy:str="hybrid")->Route:
         "audio-design":"Opus owns sonic direction; Gemini may execute bounded engine/middleware wiring",
         "level-design":"Opus owns spatial/gameplay direction; Gemini may execute blockout; fresh Opus reviews playtest evidence",
     }[task_kind]
-    if policy in {"gemini-heavy", "gemini-only"}:
+    if tp=="low":
+        rationale=f"low-token quota policy: {cfg['owner_engine']}/{cfg['owner_model']} owns {task_kind} without redundant review passes"
+    elif policy in {"gemini-heavy", "gemini-only"}:
         rationale=f"{policy} quota policy: {cfg['owner_engine']}/{cfg['owner_model']} owns {task_kind}; Gemini executes and reviews technical gates to preserve Claude quota"
     return Route(
         task_kind=task_kind,
@@ -117,6 +159,13 @@ def self_test()->None:
     assert perf.owner_engine=="gemini" and perf.reviewer_model=="sonnet"
     level=route("level-design")
     assert level.owner_model=="claude-opus-5-5" and level.reviewer_model=="claude-opus-5-5"
+    # low-token checks
+    a11y_low=route("a11y-audit", policy="gemini-heavy", token_profile="low")
+    assert a11y_low.owner_model=="gemini-4-neon-medium" and a11y_low.owner_effort=="medium" and a11y_low.reviewer_engine is None
+    ds_low_hyb=route("design-system", policy="hybrid", token_profile="low-token")
+    assert ds_low_hyb.owner_model=="sonnet" and ds_low_hyb.owner_effort=="medium" and ds_low_hyb.reviewer_engine is None
+    art_low=route("art-direction", policy="gemini-heavy", token_profile="low")
+    assert art_low.owner_model=="sonnet" and art_low.reviewer_model=="gemini-4-neon-medium"
     print("PASS: product-quality-router self-test")
 
 def main()->int:
@@ -124,13 +173,14 @@ def main()->int:
     ap.add_argument("--self-test",action="store_true")
     ap.add_argument("--task-kind",choices=sorted(_routes()))
     ap.add_argument("--policy",choices=("hybrid","gemini-heavy","gemini-only"),default="hybrid")
+    ap.add_argument("--token-profile",choices=("low","low-token","efficient","strict"),default="efficient")
     ap.add_argument("--json",action="store_true")
     args=ap.parse_args()
     if args.self_test:
         self_test(); return 0
     if not args.task_kind:
         ap.error("--task-kind is required")
-    result=route(args.task_kind, policy=args.policy)
+    result=route(args.task_kind, policy=args.policy, token_profile=args.token_profile)
     if args.json:
         print(json.dumps(asdict(result),indent=2,ensure_ascii=False))
     else:

@@ -1,7 +1,7 @@
 ---
 name: loop
 description: "Run Gearbox as a convergent engineering loop from a GitHub issue, accepted spec, or grounded request until quality gates pass, the work is blocked, or the cycle limit is reached. Includes adaptive repairs, conditional learn, and optional shipping."
-argument-hint: "[GitHub issue | spec path | request] [--auto] [--ship] [--max-cycles N] [--workers N] [--no-gemini] [--token-profile efficient|strict] [--models ask|auto|hybrid|claude-heavy|gemini-heavy] [--follow-pr]"
+argument-hint: "[GitHub issue | spec path | request] [--auto] [--ship] [--max-cycles N] [--workers N] [--no-gemini] [--token-profile low|efficient|strict] [--models ask|auto|hybrid|claude-heavy|gemini-heavy] [--follow-pr]"
 ---
 
 # Run the engineering loop

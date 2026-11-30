@@ -65,8 +65,16 @@ def route(
     claude_capabilities=(),
     cwd: Path | None = None,
     config_path: Path | None = None,
+    token_profile="from-config",
 ):
-    cfg = agy_models.resolve_config(cwd, config_path) if (cwd or config_path) else None
+    cfg = agy_models.resolve_config(cwd, config_path, token_profile=token_profile) if (cwd or config_path) else None
+    if token_profile and token_profile != "from-config":
+        effective_tp = agy_models.normalize_token_profile(token_profile)
+    elif cfg:
+        effective_tp = cfg["token_profile"]
+    else:
+        effective_tp = "efficient"
+
     resolved_gemini = {**MODELS, **(cfg["gemini_models"] if cfg else {}), **(models or {})}
     resolved_claude = {**CLAUDE_MODELS, **(cfg["claude_models"] if cfg else {}), **(claude_models or {})}
     effective_policy = policy if policy != "from-config" else (cfg["model_policy"] if cfg else "gemini-heavy")
@@ -75,12 +83,15 @@ def route(
     # directly handled below such as art-direction and 3D).
     registry = route_task.load_registry()
     if kind in registry.get("task_routes", {}) and kind not in (CREATIVE | THREE_D):
+        comp_pol = cfg["web_comp_policy"] if cfg else ("skip" if effective_tp == "low" else "auto")
         spec = route_task.route_task(
             kind,
             list(claude_capabilities),
             list(capabilities),
             scope=scope,
+            comp_policy=comp_pol,
             policy=effective_policy if effective_policy in {"hybrid", "gemini-heavy", "gemini-only"} else "hybrid",
+            token_profile=effective_tp,
         )
         r = _apply_configured_models(spec["route"], resolved_gemini, resolved_claude)
         backend = spec["router_backend"]
@@ -97,6 +108,7 @@ def route(
                 "review_provider": reviewer, "review_model": review_model,
                 "independent_review": True,
                 "specialist_backend": backend, "specialist_route": r,
+                "token_profile": effective_tp,
                 "status": "BLOCKED" if blocked else "READY",
                 "blocker": r.get("blocker") or ("provider/reviewer missing" if unavailable else None),
                 "policy": f"{effective_policy}: specialist lane ({backend}); no legacy provider",
@@ -104,8 +116,14 @@ def route(
         if backend == "product_quality":
             provider = r.get("executor_engine") or r["owner_engine"]
             model = r.get("executor_model") or r["owner_model"]
-            reviewer = r.get("reviewer_engine") or r["owner_engine"]
-            review_model = r.get("reviewer_model") or r["owner_model"]
+            if effective_tp == "low":
+                reviewer = r.get("reviewer_engine")
+                review_model = r.get("reviewer_model")
+                independent_review = bool(reviewer)
+            else:
+                reviewer = r.get("reviewer_engine") or r["owner_engine"]
+                review_model = r.get("reviewer_model") or r["owner_model"]
+                independent_review = True
             needs_claude = "claude" in {provider, reviewer, r["owner_engine"]}
             needs_gemini = "gemini" in {provider, reviewer, r["owner_engine"]}
             unavailable = (needs_gemini and not gemini) or (needs_claude and not claude)
@@ -113,8 +131,9 @@ def route(
                 "task_kind": kind, "provider": provider, "model": model,
                 "owner": {"provider": r["owner_engine"], "model": r["owner_model"], "effort": r["owner_effort"]},
                 "review_provider": reviewer, "review_model": review_model,
-                "independent_review": True,
+                "independent_review": independent_review,
                 "specialist_backend": backend, "specialist_route": r,
+                "token_profile": effective_tp,
                 "status": "BLOCKED" if unavailable else "READY",
                 "blocker": "provider/reviewer missing" if unavailable else None,
                 "policy": f"{effective_policy}: specialist lane ({backend}); no legacy provider",
@@ -138,6 +157,7 @@ def route(
             "review_provider": reviewer, "review_model": review_model,
             "independent_review": bool(reviewer),
             "specialist_backend": backend, "specialist_route": r,
+            "token_profile": effective_tp,
             "status": "BLOCKED" if blocked else "READY",
             "blocker": r.get("blocker") or ("provider/reviewer missing" if unavailable else None),
             "policy": f"{effective_policy}: specialist lane ({backend}); no legacy provider",
@@ -145,53 +165,104 @@ def route(
 
     is_critical_arch = kind in ARCHITECTURE and (risk == "critical" or complexity == "high")
     is_high_risk_work = risk in {"high", "critical"} or complexity == "high" or kind in CRITICAL
-    if kind in CREATIVE:
-        provider, model, reviewer = "claude", resolved_claude["deep"], "gemini"
-    elif kind in ARCHITECTURE:
-        # Ordinary, reversible design stays on Neon. Under gemini-heavy/gemini-only,
-        # ordinary architecture is reviewed by fresh Gemini Carbon (saving Claude Max).
-        # Critical/high-complexity design ALWAYS uses Carbon + independent Opus review.
-        provider = "gemini"
-        model = resolved_gemini["frontier"] if is_critical_arch else resolved_gemini["standard"]
-        if is_critical_arch:
-            reviewer = "claude"
-        elif effective_policy in {"gemini-heavy", "gemini-only"}:
-            reviewer = "gemini"
-        else:
-            reviewer = "claude"
-    elif kind in THREE_D:
-        provider, model, reviewer = "gemini", resolved_gemini["frontier"], "gemini"
-    elif kind in ECONOMY_KINDS and risk == "low":
-        provider, model, reviewer = "gemini", resolved_gemini["economy"], None
-    elif is_high_risk_work:
-        provider = "gemini"
-        model = resolved_gemini["deep"]
-        # Under gemini-heavy, high-risk/security/persistence/migration still gets
-        # independent Claude review (where Claude Max adds maximum leverage).
-        reviewer = "gemini" if effective_policy == "gemini-only" else "claude"
-    else:
-        provider = "gemini"
-        model = resolved_gemini["standard"]
-        # Under gemini-heavy (Google AI Ultra + Claude Max), ordinary low/medium tasks
-        # are reviewed by a fresh Gemini Neon High worker instead of burning Claude quota.
-        reviewer = "gemini" if effective_policy in {"gemini-heavy", "gemini-only"} else "claude"
-
     requires3d = kind in THREE_D
+
+    if effective_tp == "low":
+        if is_critical_arch:
+            # Critical/high-complexity architecture NEVER downgrades even in low-token mode.
+            provider = "gemini"
+            model = resolved_gemini["frontier"]
+            reviewer = "claude"
+            review_model = resolved_claude["deep"]
+        elif requires3d:
+            provider = "gemini"
+            model = resolved_gemini["frontier"]
+            reviewer = "gemini"
+            review_model = model
+        elif kind in CREATIVE:
+            provider = "claude"
+            model = resolved_claude["standard"]
+            reviewer = "gemini"
+            review_model = resolved_gemini["standard"]
+        elif (
+            risk == "low"
+            and complexity in {"low", "medium"}
+            and kind not in (CRITICAL | ARCHITECTURE | CREATIVE | THREE_D)
+        ) or (kind in ECONOMY_KINDS and risk == "low"):
+            provider = "gemini"
+            model = resolved_gemini["economy"]
+            if kind in ECONOMY_KINDS or effective_policy in {"gemini-heavy", "gemini-only"}:
+                reviewer = None
+                review_model = None
+            else:
+                reviewer = "claude"
+                review_model = resolved_claude["fast"]
+        elif kind in ARCHITECTURE:
+            provider = "gemini"
+            model = resolved_gemini["standard"]
+            reviewer = "gemini" if effective_policy in {"gemini-heavy", "gemini-only"} else "claude"
+            review_model = resolved_gemini["deep"] if reviewer == "gemini" else resolved_claude["standard"]
+        elif is_high_risk_work:
+            provider = "gemini"
+            reviewer = "gemini" if effective_policy == "gemini-only" else "claude"
+            if risk == "critical":
+                model = resolved_gemini["deep"]
+                review_model = resolved_gemini["frontier"] if reviewer == "gemini" else resolved_claude["deep"]
+            else:
+                model = resolved_gemini["deep"] if complexity == "high" else resolved_gemini["standard"]
+                review_model = resolved_gemini["deep"] if reviewer == "gemini" else resolved_claude["standard"]
+        else:
+            provider = "gemini"
+            model = resolved_gemini["standard"]
+            reviewer = "gemini" if effective_policy in {"gemini-heavy", "gemini-only"} else "claude"
+            review_model = resolved_gemini["economy"] if reviewer == "gemini" else resolved_claude["fast"]
+    else:
+        if kind in CREATIVE:
+            provider, model, reviewer = "claude", resolved_claude["deep"], "gemini"
+        elif kind in ARCHITECTURE:
+            # Ordinary, reversible design stays on Neon. Under gemini-heavy/gemini-only,
+            # ordinary architecture is reviewed by fresh Gemini Carbon (saving Claude Max).
+            # Critical/high-complexity design ALWAYS uses Carbon + independent Opus review.
+            provider = "gemini"
+            model = resolved_gemini["frontier"] if is_critical_arch else resolved_gemini["standard"]
+            if is_critical_arch:
+                reviewer = "claude"
+            elif effective_policy in {"gemini-heavy", "gemini-only"}:
+                reviewer = "gemini"
+            else:
+                reviewer = "claude"
+        elif requires3d:
+            provider, model, reviewer = "gemini", resolved_gemini["frontier"], "gemini"
+        elif kind in ECONOMY_KINDS and risk == "low":
+            provider, model, reviewer = "gemini", resolved_gemini["economy"], None
+        elif is_high_risk_work:
+            provider = "gemini"
+            model = resolved_gemini["deep"]
+            # Under gemini-heavy, high-risk/security/persistence/migration still gets
+            # independent Claude review (where Claude Max adds maximum leverage).
+            reviewer = "gemini" if effective_policy == "gemini-only" else "claude"
+        else:
+            provider = "gemini"
+            model = resolved_gemini["standard"]
+            # Under gemini-heavy (Google AI Ultra + Claude Max), ordinary low/medium tasks
+            # are reviewed by a fresh Gemini Neon High worker instead of burning Claude quota.
+            reviewer = "gemini" if effective_policy in {"gemini-heavy", "gemini-only"} else "claude"
+
+        if reviewer == "gemini" and requires3d:
+            review_model = model
+        elif reviewer == "gemini" and kind in ARCHITECTURE:
+            review_model = resolved_gemini["frontier"]
+        elif reviewer == "gemini":
+            review_model = resolved_gemini["deep"]
+        elif reviewer == "claude":
+            review_model = resolved_claude["deep"] if (is_critical_arch or risk == "critical") else resolved_claude["standard"]
+        else:
+            review_model = None
+
     blocked3d = requires3d and not ({"blender", "godot"} & set(capabilities))
     unavailable = not (gemini if provider == "gemini" else claude)
     unavailable_review = (reviewer == "gemini" and not gemini) or (reviewer == "claude" and not claude)
     blocked = unavailable or unavailable_review or blocked3d
-
-    if reviewer == "gemini" and requires3d:
-        review_model = model
-    elif reviewer == "gemini" and kind in ARCHITECTURE:
-        review_model = resolved_gemini["frontier"]
-    elif reviewer == "gemini":
-        review_model = resolved_gemini["deep"]
-    elif reviewer == "claude":
-        review_model = resolved_claude["deep"] if (is_critical_arch or risk == "critical") else resolved_claude["standard"]
-    else:
-        review_model = None
 
     return {
         "task_kind": kind,
@@ -200,6 +271,7 @@ def route(
         "review_provider": reviewer,
         "review_model": review_model,
         "independent_review": bool(reviewer),
+        "token_profile": effective_tp,
         "status": "BLOCKED" if blocked else "READY",
         "blocker": (
             "provider/reviewer missing" if unavailable or unavailable_review
@@ -248,6 +320,28 @@ def self_test():
     assert route("model-3d", capabilities=["godot"])["review_provider"] == "gemini"
     web = route("web-design", capabilities=["browser"], claude_capabilities=["inspo"])
     assert web["status"] == "READY" and web["provider"] == "gemini" and web["director"]["provider"] == "claude"
+
+    # Low-token mode checks
+    low_feat_gh = route("feature", risk="low", complexity="medium", claude=False, policy="gemini-heavy", token_profile="low")
+    assert low_feat_gh["token_profile"] == "low"
+    assert low_feat_gh["model"] == MODELS["economy"] and low_feat_gh["independent_review"] is False
+    low_feat_hyb_low = route("feature", risk="low", complexity="medium", policy="hybrid", token_profile="low")
+    assert low_feat_hyb_low["model"] == MODELS["economy"]
+    assert low_feat_hyb_low["review_provider"] == "claude" and low_feat_hyb_low["review_model"] == "haiku"
+    assert low_feat_hyb_low["independent_review"] is True
+    assert route("feature", risk="low", complexity="medium", claude=False, policy="hybrid", token_profile="low")["status"] == "BLOCKED"
+    low_feat_med = route("feature", risk="medium", complexity="medium", policy="gemini-heavy", token_profile="low")
+    assert low_feat_med["model"] == MODELS["standard"] and low_feat_med["review_model"] == MODELS["economy"]
+    low_feat_hyb = route("feature", risk="medium", complexity="medium", policy="hybrid", token_profile="low")
+    assert low_feat_hyb["review_provider"] == "claude" and low_feat_hyb["review_model"] == "haiku"
+    low_a11y = route("a11y-audit", claude=False, policy="gemini-heavy", token_profile="low")
+    assert low_a11y["review_provider"] is None and low_a11y["independent_review"] is False
+    low_art = route("art-direction", token_profile="low")
+    assert low_art["provider"] == "claude" and low_art["model"] == CLAUDE_MODELS["standard"]
+    assert low_art["review_provider"] == "gemini" and low_art["review_model"] == MODELS["standard"]
+    low_crit_arch = route("architecture", risk="critical", token_profile="low")
+    assert low_crit_arch["model"] == MODELS["frontier"] and low_crit_arch["review_model"] == "claude-opus-5-5"
+    assert route("architecture", risk="critical", claude=False, token_profile="low")["status"] == "BLOCKED"
     print("PASS: Gemini/Claude router self-test")
 
 
@@ -258,6 +352,8 @@ def main():
     ap.add_argument("--complexity", choices=["low", "medium", "high"], default="medium")
     ap.add_argument("--scope", choices=["refine", "surface", "redesign"], default="surface")
     ap.add_argument("--policy", choices=["hybrid", "gemini-heavy", "claude-heavy", "gemini-only", "from-config"], default="hybrid")
+    ap.add_argument("--token-profile", choices=["low", "low-token", "efficient", "strict", "from-config"], default="from-config")
+    ap.add_argument("--low-token", action="store_true")
     ap.add_argument("--no-gemini", action="store_true")
     ap.add_argument("--no-claude", action="store_true")
     ap.add_argument("--gemini-capability", action="append", default=[])
@@ -281,6 +377,7 @@ def main():
         claude_capabilities=a.claude_capability,
         cwd=a.cwd,
         config_path=a.config,
+        token_profile="low" if a.low_token else a.token_profile,
     )
     print(json.dumps(result, indent=2))
     if result["status"] != "READY":

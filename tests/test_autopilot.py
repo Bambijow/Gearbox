@@ -188,6 +188,57 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(self.pilot(gh).drain(max_merges=1, max_hours=1), "merge budget reached")
         self.assertEqual(len(gh.merges()), 1)
 
+    def test_low_token_forwards_flag_to_issue_repair_and_resume(self):
+        gh = FakeGitHub([issue(1)], checks=("fail", "pass"))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        (repo / ".gearbox").mkdir()
+        (repo / ".gearbox" / "config.md").write_text("---\ntoken_profile: low-token\n---\n", encoding="utf-8")
+        cfg = ap.load_config(repo)
+        self.assertEqual(cfg["token_profile"], "low-token")
+        pilot = ap.Autopilot(repo, cfg, gh, lambda s: None, repo / "logs")
+        stop = pilot.drain(max_merges=10, max_hours=1)
+        self.assertEqual(stop, "backlog empty")
+        children = [c[2] for c in gh.calls if c[0] == "claude"]
+        self.assertEqual(
+            children,
+            [
+                "/gearbox:issue 1 --auto --ship --follow-pr --token-profile low",
+                "/gearbox:continue-pr 100 --auto --token-profile low",
+            ],
+        )
+        resumed = ap.build_resume_prompt(7, {"q": "yes"}, approve_plan=True, token_profile="low-token")
+        self.assertTrue(
+            resumed.splitlines()[0].endswith("--approve-plan --token-profile low"),
+            resumed.splitlines()[0],
+        )
+        default_resumed = ap.build_resume_prompt(7, {"q": "yes"}, approve_plan=True, token_profile="efficient")
+        self.assertNotIn("--token-profile", default_resumed.splitlines()[0])
+
+        # Explicit --token-profile efficient or strict overrides token_profile: low in .gearbox/config.md
+        for explicit_tp in ("efficient", "strict"):
+            gh_ov = FakeGitHub([issue(1)], checks=("fail", "pass"))
+            cfg_ov = ap.load_config(repo)
+            cfg_ov["token_profile"] = explicit_tp
+            cfg_ov["token_profile_explicit"] = "true"
+            pilot_ov = ap.Autopilot(repo, cfg_ov, gh_ov, lambda s: None, repo / f"logs-{explicit_tp}")
+            self.assertEqual(pilot_ov.drain(max_merges=10, max_hours=1), "backlog empty")
+            children_ov = [c[2] for c in gh_ov.calls if c[0] == "claude"]
+            self.assertEqual(
+                children_ov,
+                [
+                    f"/gearbox:issue 1 --auto --ship --follow-pr --token-profile {explicit_tp}",
+                    f"/gearbox:continue-pr 100 --auto --token-profile {explicit_tp}",
+                ],
+            )
+            resumed_ov = ap.build_resume_prompt(
+                7, {"q": "yes"}, approve_plan=True, token_profile=explicit_tp, explicit_token_profile=True
+            )
+            self.assertTrue(resumed_ov.splitlines()[0].endswith(f"--approve-plan --token-profile {explicit_tp}"))
+
+
+
 
 def _write_spec_blocked(repo: Path, issue_num: int, questions: list[dict]) -> Path:
     run_dir = repo / ".gearbox" / "runs" / f"issue-{issue_num}"

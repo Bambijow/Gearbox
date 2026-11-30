@@ -63,11 +63,19 @@ def route_task(
     policy:str="hybrid",
     cwd:Path|None=None,
     config_path:Path|None=None,
+    token_profile:str="from-config",
 ):
-    cfg = agy_models.resolve_config(cwd, config_path) if (cwd or config_path) else None
+    cfg = agy_models.resolve_config(cwd, config_path, token_profile=token_profile) if (cwd or config_path) else None
+    if token_profile and token_profile != "from-config":
+        effective_tp = agy_models.normalize_token_profile(token_profile)
+    elif cfg:
+        effective_tp = cfg["token_profile"]
+    else:
+        effective_tp = "efficient"
     effective_policy = (cfg["model_policy"] if cfg else "gemini-heavy") if policy == "from-config" else policy
     if effective_policy not in {"hybrid", "gemini-heavy", "gemini-only"}:
         effective_policy = "hybrid"
+    effective_comp = cfg["web_comp_policy"] if (comp_policy == "auto" and cfg) else comp_policy
 
     registry=load_registry()
     entry=registry.get("task_routes",{}).get(task_kind)
@@ -81,15 +89,16 @@ def route_task(
             scope,
             claude_capabilities,
             gemini_capabilities,
-            comp_policy=comp_policy,
+            comp_policy=effective_comp,
             image_generation_available=image_generation_available,
             image_generation_model=image_model,
             image_edit_model=image_edit_model,
             creative=bool(entry.get("creative",False)),
             policy=effective_policy,
+            token_profile=effective_tp,
         )
     elif router=="product_quality":
-        result=product_quality_router.route(task_kind, policy=effective_policy)
+        result=product_quality_router.route(task_kind, policy=effective_policy, token_profile=effective_tp)
     else:
         raise SystemExit(f"unknown router backend: {router}")
     payload=asdict(result) if is_dataclass(result) else dict(result)
@@ -100,6 +109,7 @@ def route_task(
         "task_kind":task_kind,
         "router_backend":router,
         "policy":effective_policy,
+        "token_profile":effective_tp,
         "route":payload,
     }
 
@@ -115,6 +125,10 @@ def self_test()->None:
     assert r["router_backend"]=="product_quality" and r["route"]["owner_model"]=="sonnet"
     r_gh=route_task("a11y-audit",[],[],policy="gemini-heavy")
     assert r_gh["route"]["owner_engine"]=="gemini"
+    r_low_web=route_task("web-design",["inspo"],["browser"],image_generation_available=True,policy="gemini-heavy",token_profile="low")
+    assert r_low_web["token_profile"]=="low" and not r_low_web["route"]["comp_enabled"]
+    r_low_a11y=route_task("a11y-audit",[],[],policy="gemini-heavy",token_profile="low-token")
+    assert r_low_a11y["token_profile"]=="low" and r_low_a11y["route"]["owner_model"]=="gemini-4-neon-medium"
     print("PASS: unified route-task self-test")
 
 def main()->int:
@@ -123,6 +137,7 @@ def main()->int:
     ap.add_argument("--task-kind")
     ap.add_argument("--scope",choices=("refine","surface","redesign"),default="surface")
     ap.add_argument("--policy",choices=("hybrid","gemini-heavy","gemini-only","from-config"),default="hybrid")
+    ap.add_argument("--token-profile",choices=("low","low-token","efficient","strict","from-config"),default="from-config")
     ap.add_argument("--claude-capability",action="append",default=[])
     ap.add_argument("--gemini-capability",action="append",default=[])
     ap.add_argument("--comp",choices=("auto","require","skip"),default="auto")
@@ -146,6 +161,7 @@ def main()->int:
         policy=args.policy,
         cwd=args.cwd,
         config_path=args.config,
+        token_profile=args.token_profile,
     )
     print(json.dumps(payload,indent=2,ensure_ascii=False))
     blocked=bool(payload["route"].get("blocked",False))

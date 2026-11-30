@@ -1,7 +1,7 @@
 ---
 name: autopilot
 description: "Drain a repository's labelled GitHub issue backlog autonomously: each ready issue runs in its own fresh `claude -p` Gearbox loop, and PRs merge only through a gate (all checks green on the exact head, no guarded path touched). Stops on empty backlog, human-needed blockers, pause issue, or budget."
-argument-hint: "<GitHub URL | owner/name | local path> [--max-merges N] [--max-hours H] [--queue] [--no-escalate] [--resume-issue N --answer k=v]"
+argument-hint: "<GitHub URL | owner/name | local path> [--low-token] [--max-merges N] [--max-hours H] [--queue] [--no-escalate] [--resume-issue N --answer k=v]"
 disable-model-invocation: true
 ---
 # Autopilot: drain the issue backlog

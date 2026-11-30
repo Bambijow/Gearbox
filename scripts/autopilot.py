@@ -44,6 +44,7 @@ DEFAULTS = {
     "autopilot_agy_no_sandbox": "false",
     "gemini_bin": "agy",
     "orchestrator_model": "",
+    "token_profile": "",
 }
 MAX_CONSECUTIVE_FAILURES = 3
 DEP_LINE = re.compile(r"(d[ée]pend|depends on|blocked by|requires)", re.I)
@@ -101,7 +102,7 @@ def load_config(repo: Path) -> dict[str, str]:
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             m = re.match(r"^([a-z_]+):\s*(.*?)\s*$", line)
             if m and m.group(1) in cfg:
-                cfg[m.group(1)] = m.group(2).strip("'\"")
+                cfg[m.group(1)] = agy_models._strip_inline_comment(m.group(2)).strip("'\"")
     return cfg
 
 
@@ -353,12 +354,25 @@ def apply_human_answers(repo: Path, issue_num: int, answers: dict[str, str],
     return response_path
 
 
+def _format_token_profile_flag(token_profile: str | None, *, explicit: bool = False) -> str:
+    raw = (token_profile or "").strip()
+    if not raw and not explicit:
+        return ""
+    tp = agy_models.normalize_token_profile(raw)
+    if tp in {"low", "strict"} or explicit:
+        return f" --token-profile {tp}"
+    return ""
+
+
 def build_resume_prompt(issue_num: int, answers: dict[str, str],
-                        response: str = "", approve_plan: bool = False) -> str:
+                        response: str = "", approve_plan: bool = False,
+                        token_profile: str = "", *,
+                        explicit_token_profile: bool = False) -> str:
     """Build the /gearbox:resume command prompt carrying the human's answers back into the child run."""
     cmd = f"/gearbox:resume issue-{issue_num} --auto --ship --follow-pr"
     if approve_plan:
         cmd += " --approve-plan"
+    cmd += _format_token_profile_flag(token_profile, explicit=explicit_token_profile)
     parts = [cmd]
     if answers:
         formatted = "\n".join(f"- {k}: {v}" for k, v in answers.items())
@@ -448,12 +462,18 @@ class Autopilot:
         self.run(["git", "switch", "--quiet", base], self.repo, 60)
         self.run(["git", "pull", "--quiet", "--ff-only"], self.repo, 300)
 
+    def _explicit_token_profile(self) -> bool:
+        return (self.cfg.get("token_profile_explicit") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+    def _token_profile_suffix(self) -> str:
+        return _format_token_profile_flag(self.cfg.get("token_profile"), explicit=self._explicit_token_profile())
+
     def finish_pr(self, pr: int, issue: int, remaining: float) -> bool:
         timeout = float(self.cfg["autopilot_check_timeout_min"]) * 60
         verdict = merge_gate(self.repo, pr, self.guarded, timeout, self.run, self.sleep)
         if verdict.get("checks_failed"):
             self.note(event="repair", pr=pr, reason=verdict["reason"])
-            self.child(f"/gearbox:continue-pr {pr} --auto", f"pr-{pr}-repair", remaining)
+            self.child(f"/gearbox:continue-pr {pr} --auto{self._token_profile_suffix()}", f"pr-{pr}-repair", remaining)
             verdict = merge_gate(self.repo, pr, self.guarded, timeout, self.run, self.sleep)
         if verdict["status"] != "MERGED":
             self.flag(pr, "pr", verdict["reason"])
@@ -545,7 +565,18 @@ class Autopilot:
                     apply_human_answers(self.repo, n, answers or {}, response, approve_plan)
                 self.run(["gh", "issue", "edit", str(n), "--remove-label", NEEDS_HUMAN], self.repo, 60)
                 self.note(event="resume", issue=n, title=title)
-                self.child(build_resume_prompt(n, answers or {}, response, approve_plan), f"issue-{n}-resume", remaining)
+                self.child(
+                    build_resume_prompt(
+                        n,
+                        answers or {},
+                        response,
+                        approve_plan,
+                        token_profile=self.cfg.get("token_profile", ""),
+                        explicit_token_profile=self._explicit_token_profile(),
+                    ),
+                    f"issue-{n}-resume",
+                    remaining,
+                )
                 outcome, ok = self._handle_child_outcome(n, title, f"issue-{n}-resume", end, escalate)
                 if outcome == "escalate":
                     return "needs_human"
@@ -570,7 +601,7 @@ class Autopilot:
                 return f"backlog blocked, waiting on a human: {left}" if left else "backlog empty"
             n = issue["number"]
             self.note(event="start", issue=n, title=issue["title"])
-            self.child(f"/gearbox:issue {n} --auto --ship --follow-pr", f"issue-{n}", remaining)
+            self.child(f"/gearbox:issue {n} --auto --ship --follow-pr{self._token_profile_suffix()}", f"issue-{n}", remaining)
             outcome, ok = self._handle_child_outcome(n, issue["title"], f"issue-{n}", end, escalate)
             if outcome == "escalate":
                 return "needs_human"
@@ -599,6 +630,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-hours", type=float)
     p.add_argument("--runner", choices=["auto", "agy", "claude"], help="Override autopilot_runner from .gearbox/config.md")
     p.add_argument("--model", help="Override autopilot_model (e.g. configured Neon slug for agy)")
+    p.add_argument("--low-token", action="store_true", help="Run child Gearbox issues in low-token mode")
+    p.add_argument("--token-profile", choices=["low", "low-token", "efficient", "strict"], help="Override token_profile from .gearbox/config.md")
     p.add_argument("--no-escalate", action="store_true", help="flag needs-human on GitHub instead of pausing for orchestrator answers")
     p.add_argument("--resume-issue", type=int, help="resume a paused issue run with human answers before draining the queue")
     p.add_argument("--answer", action="append", default=[], help="human answer in KEY=VALUE form (repeatable)")
@@ -616,6 +649,12 @@ def main(argv: list[str] | None = None) -> int:
         cfg["autopilot_runner"] = a.runner
     if a.model:
         cfg["autopilot_model"] = a.model
+    if a.low_token:
+        cfg["token_profile"] = "low"
+        cfg["token_profile_explicit"] = "true"
+    elif a.token_profile:
+        cfg["token_profile"] = a.token_profile
+        cfg["token_profile_explicit"] = "true"
     pilot = Autopilot(repo, cfg)
     runner_kind, runner_bin = pilot.resolve_runner()
     if not shutil.which(runner_bin):

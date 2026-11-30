@@ -7,6 +7,11 @@ import json
 import tempfile
 from pathlib import Path
 
+try:
+    from . import agy_models
+except ImportError:
+    import agy_models
+
 SECTIONS=[
     ("ROLE","role"),
     ("ISSUE / OUTCOME","outcome"),
@@ -69,10 +74,22 @@ def _lines(value)->list[str]:
     if isinstance(value,dict):return [json.dumps(value,sort_keys=True,ensure_ascii=False)]
     return [str(value)]
 
-def _section_lines(data:dict,key:str)->list[str]:
+DEFAULT_MAX_BYTES={"low":6144,"efficient":12288,"strict":16384}
+
+def _normalize_token_profile(value:str|None)->str:
+    if not value:
+        return "efficient"
+    norm=str(value).strip().lower()
+    if norm in {"low","low-token","low_token"}:
+        return "low"
+    if norm=="strict":
+        return "strict"
+    return "efficient"
+
+def _section_lines(data:dict,key:str,tp:str="efficient")->list[str]:
     if key=="required_capabilities" and key in data and data[key]==[]:return ["[]"]
     vals=_lines(data.get(key))
-    if key=="review_focus": vals=vals[:5]
+    if key=="review_focus": vals=vals[:3 if tp=="low" else 5]
     return vals
 
 def _render(section_values:dict[str,list[str]],omitted:dict[str,int])->str:
@@ -90,20 +107,43 @@ def _render(section_values:dict[str,list[str]],omitted:dict[str,int])->str:
         blocks.append(f"{title}\n{body}")
     return "\n\n".join(blocks).rstrip()+"\n"
 
-def compile_packet(data:dict,max_bytes:int)->tuple[str,dict]:
-    required=validate_packet(data,max_bytes)
-    values={key:_section_lines(data,key) for _title,key in SECTIONS}
+def compile_packet(
+    data:dict,
+    max_bytes:int|None=None,
+    *,
+    token_profile:str|None=None,
+    cwd:Path|None=None,
+    config_path:Path|None=None,
+)->tuple[str,dict]:
+    cfg=agy_models.resolve_config(cwd,config_path) if (cwd is not None or config_path is not None) else None
+    if token_profile is not None and str(token_profile).strip() and token_profile!="from-config":
+        tp=_normalize_token_profile(token_profile)
+        default_cap=DEFAULT_MAX_BYTES[tp]
+    elif isinstance(data,dict) and data.get("token_profile") and data.get("token_profile")!="from-config":
+        tp=_normalize_token_profile(data.get("token_profile"))
+        default_cap=DEFAULT_MAX_BYTES[tp]
+    elif cfg is not None:
+        tp=cfg["token_profile"]
+        default_cap=cfg["context_max_bytes"]
+    else:
+        tp="efficient"
+        default_cap=DEFAULT_MAX_BYTES["efficient"]
+
+    effective_max=default_cap if max_bytes is None else max_bytes
+    required=validate_packet(data,effective_max)
+    values={key:_section_lines(data,key,tp) for _title,key in SECTIONS}
     omitted={}
+    low_caps={"pointers":6,"dependencies":4}
     for key,policy in COMPRESSIBLE.items():
         vals=values[key]
-        cap=policy["initial_cap"]
+        cap=low_caps[key] if tp=="low" else policy["initial_cap"]
         if len(vals)>cap:
             omitted[key]=len(vals)-cap
             values[key]=vals[:cap]
 
     packet=_render(values,omitted)
     order=["pointers","dependencies"]
-    while len(packet.encode("utf-8"))>max_bytes:
+    while len(packet.encode("utf-8"))>effective_max:
         changed=False
         for key in order:
             min_keep=COMPRESSIBLE[key]["min_keep"]
@@ -115,12 +155,13 @@ def compile_packet(data:dict,max_bytes:int)->tuple[str,dict]:
                 break
         if not changed:
             hard_bytes=len(_render({k:v for k,v in values.items() if k not in COMPRESSIBLE},{}).encode("utf-8"))
-            raise SystemExit(f"context packet exceeds budget after safe compression: {len(packet.encode('utf-8'))}>{max_bytes}; non-compressible bytes={hard_bytes}")
+            raise SystemExit(f"context packet exceeds budget after safe compression: {len(packet.encode('utf-8'))}>{effective_max}; non-compressible bytes={hard_bytes}")
 
     b=packet.encode("utf-8")
     digest=hashlib.sha256(b).hexdigest()
     manifest={
-        "schema_version":2,"sha256":digest,"bytes":len(b),"max_bytes":max_bytes,
+        "schema_version":2,"sha256":digest,"bytes":len(b),"max_bytes":effective_max,
+        "token_profile":tp,
         "sections":[title for title,key in SECTIONS if values.get(key) or omitted.get(key)],
         "pointer_count":len(values.get("pointers",[])),
         "compression":{"omitted":omitted,"compressed":bool(omitted)},
@@ -134,13 +175,20 @@ def self_test():
         "required_capabilities":[],"ownership":["src/x.ts"],"verify":["pytest x"],
         "output_contract":"diff, evidence and remaining uncertainty",
         "pointers":[f"docs/{i}.md" for i in range(30)],
-        "dependencies":[f"D{i}" for i in range(10)]
+        "dependencies":[f"D{i}" for i in range(10)],
+        "review_focus":["F1","F2","F3","F4","F5"],
     }
     packet,manifest=compile_packet(data,1200)
     assert packet.count("- A")==1
     assert "REQUIRED CAPABILITIES\n- []" in packet
     assert "OWNERSHIP\n- src/x.ts" in packet and "VERIFY\n- pytest x" in packet
     assert manifest["compression"]["compressed"] is True and manifest["bytes"]<=1200
+    assert manifest["token_profile"]=="efficient"
+    low_packet,low_manifest=compile_packet(data,token_profile="low-token")
+    assert low_manifest["token_profile"]=="low" and low_manifest["max_bytes"]==6144
+    assert low_manifest["pointer_count"]==6 and "- F4" not in low_packet and "- F3" in low_packet
+    eff_packet,eff_manifest=compile_packet({**data,"token_profile":"low"},token_profile="efficient")
+    assert eff_manifest["token_profile"]=="efficient" and eff_manifest["max_bytes"]==12288 and "- F5" in eff_packet
     try:
         compile_packet({**data,"task":"y"*1000},100)
         raise AssertionError("hard overflow should fail")
@@ -151,11 +199,12 @@ def self_test():
 
 def main():
     ap=argparse.ArgumentParser(description="Compile a bounded, hashable worker context packet with safe low-priority compression.")
-    ap.add_argument("--self-test",action="store_true");ap.add_argument("--input");ap.add_argument("--output");ap.add_argument("--manifest");ap.add_argument("--max-bytes",type=int,default=12288)
+    ap.add_argument("--self-test",action="store_true");ap.add_argument("--input");ap.add_argument("--output");ap.add_argument("--manifest");ap.add_argument("--max-bytes",type=int,default=None);ap.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"],default=None);ap.add_argument("--low-token",action="store_true");ap.add_argument("--cwd",type=Path);ap.add_argument("--config",type=Path)
     args=ap.parse_args()
     if args.self_test:self_test();return 0
     if not args.input:ap.error("--input is required")
-    data=json.loads(Path(args.input).read_text(encoding="utf-8"));packet,manifest=compile_packet(data,args.max_bytes)
+    tp_arg="low" if args.low_token else args.token_profile
+    data=json.loads(Path(args.input).read_text(encoding="utf-8"));packet,manifest=compile_packet(data,args.max_bytes,token_profile=tp_arg,cwd=args.cwd,config_path=args.config)
     if args.output:
         Path(args.output).parent.mkdir(parents=True,exist_ok=True);Path(args.output).write_text(packet,encoding="utf-8")
     if args.manifest:

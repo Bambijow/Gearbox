@@ -44,6 +44,7 @@ class Route:
 
 def route(args: argparse.Namespace) -> Route:
     kind = args.task_kind
+    tp = agy_models.normalize_token_profile(getattr(args, "token_profile", "efficient"))
     score = BASE.get(kind, 2)
     score += RISK[args.risk]
     score += AMBIGUITY[args.ambiguity]
@@ -56,7 +57,7 @@ def route(args: argparse.Namespace) -> Route:
     # noisy classifier marked it risky. Architecture decisions must be split
     # into an architecture task plus a separate cheap documentation task.
     if kind in CHEAP_KINDS:
-        effort = "medium" if args.risk in {"high", "critical"} else "low"
+        effort = "low" if tp == "low" else ("medium" if args.risk in {"high", "critical"} else "low")
         return Route(
             tier="bounded",
             model_class="economy",
@@ -74,11 +75,15 @@ def route(args: argparse.Namespace) -> Route:
         and args.breadth == "broad"
         and args.verification == "weak"
     )
-    escalated = kind in FRONTIER_ELIGIBLE_KINDS and args.failed_attempts >= 2 and score >= 8
+    min_escalation_score = 9 if tp == "low" else 8
+    escalated = kind in FRONTIER_ELIGIBLE_KINDS and args.failed_attempts >= 2 and score >= min_escalation_score
     frontier = bool(args.force_frontier or exceptional_shape or escalated)
 
     if frontier:
-        effort = "high" if args.failed_attempts >= 3 or args.frontier_high else "medium"
+        if tp == "low":
+            effort = "high" if args.frontier_high else "medium"
+        else:
+            effort = "high" if args.failed_attempts >= 3 or args.frontier_high else "medium"
         reason = "explicit frontier override" if args.force_frontier else (
             "exceptional critical shape" if exceptional_shape else "deep route failed repeatedly"
         )
@@ -90,6 +95,45 @@ def route(args: argparse.Namespace) -> Route:
             score=score,
             frontier=True,
             rationale=f"{reason}; Carbon is reserved for exceptional escalation only",
+        )
+
+    if tp == "low":
+        if score <= 3 or (
+            score <= 4
+            and args.risk == "low"
+            and args.ambiguity == "low"
+            and args.failed_attempts == 0
+            and kind in NORMAL_KINDS
+        ):
+            return Route(
+                "bounded",
+                "economy",
+                args.hydrogen_model,
+                "low",
+                score,
+                False,
+                "low-token profile: bounded low-risk work routes to Hydrogen/low",
+            )
+        if score <= 6:
+            effort = "low" if (args.risk == "low" and args.failed_attempts == 0) else "medium"
+            return Route(
+                "normal",
+                "standard",
+                args.neon_model,
+                effort,
+                score,
+                False,
+                "low-token profile: ordinary engineering work stays on Neon with conservative effort",
+            )
+        effort = "medium" if (args.failed_attempts == 0 and args.risk != "critical") else "high"
+        return Route(
+            "deep",
+            "standard",
+            args.neon_model,
+            effort,
+            score,
+            False,
+            "low-token profile: deep engineering work stays on Neon and reserves high effort for critical/retried tasks",
         )
 
     if score <= 2:
@@ -107,6 +151,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--breadth", default="moderate", choices=BREADTH)
     p.add_argument("--verification", default="strong", choices=VERIFICATION)
     p.add_argument("--failed-attempts", type=int, default=0)
+    p.add_argument("--token-profile", default="from-config", choices=["low", "low-token", "efficient", "strict", "from-config"])
     p.add_argument("--cwd", type=Path)
     p.add_argument("--config", type=Path)
     p.add_argument("--hydrogen-model", default=None)
@@ -120,7 +165,14 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _apply_defaults(a: argparse.Namespace) -> argparse.Namespace:
-    cfg = agy_models.resolve_config(a.cwd, a.config) if (a.cwd or a.config) else None
+    req_tp = getattr(a, "token_profile", "from-config")
+    cfg = agy_models.resolve_config(a.cwd, a.config, token_profile=req_tp) if (a.cwd or a.config) else None
+    if req_tp and req_tp != "from-config":
+        a.token_profile = agy_models.normalize_token_profile(req_tp)
+    elif cfg:
+        a.token_profile = cfg["token_profile"]
+    else:
+        a.token_profile = "efficient"
     g = cfg["gemini_models"] if cfg else agy_models.DEFAULT_GEMINI_MODELS
     if not a.hydrogen_model:
         a.hydrogen_model = g["economy"]
@@ -138,6 +190,13 @@ def self_test() -> None:
         (["--task-kind", "feature", "--risk", "medium", "--ambiguity", "low", "--breadth", "moderate", "--verification", "strong"], "gemini-4-neon-medium", "medium"),
         (["--task-kind", "migration", "--risk", "high", "--ambiguity", "medium", "--breadth", "broad", "--verification", "weak"], "gemini-4-neon-medium", "high"),
         (["--task-kind", "debug", "--risk", "high", "--ambiguity", "high", "--breadth", "broad", "--verification", "weak", "--failed-attempts", "2"], "gemini-4-carbon-high", "medium"),
+        # low-token profile cases
+        (["--token-profile", "low", "--task-kind", "docs", "--risk", "critical"], "gemini-4-hydrogen-low", "low"),
+        (["--token-profile", "low", "--task-kind", "feature", "--risk", "low", "--ambiguity", "low", "--breadth", "broad", "--verification", "medium"], "gemini-4-hydrogen-low", "low"),
+        (["--token-profile", "low", "--task-kind", "migration", "--risk", "high", "--ambiguity", "medium", "--breadth", "broad", "--verification", "weak"], "gemini-4-neon-medium", "medium"),
+        (["--token-profile", "low-token", "--task-kind", "migration", "--risk", "critical", "--ambiguity", "medium", "--breadth", "broad", "--verification", "weak"], "gemini-4-neon-medium", "high"),
+        (["--token-profile", "low", "--task-kind", "debug", "--risk", "low", "--ambiguity", "low", "--breadth", "narrow", "--verification", "medium", "--failed-attempts", "2"], "gemini-4-neon-medium", "high"),
+        (["--token-profile", "low", "--task-kind", "debug", "--risk", "high", "--ambiguity", "high", "--breadth", "broad", "--verification", "weak", "--failed-attempts", "3"], "gemini-4-carbon-high", "medium"),
     ]
     for argv, model, effort in cases:
         a = _apply_defaults(p.parse_args(argv))

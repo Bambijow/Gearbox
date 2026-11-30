@@ -12,6 +12,11 @@ import tempfile
 import time
 from pathlib import Path
 
+try:
+    from . import agy_models
+except ImportError:
+    import agy_models
+
 SCHEMA_VERSION=9
 DEFAULT_BUDGETS={
     "max_cycles":3,
@@ -99,6 +104,8 @@ def normalize(d):
                 rp[k]=v; changed=True
     if "cache" not in d:
         d["cache"]={"hits":0,"misses":0,"items":[]}; changed=True
+    if "token_profile" not in d:
+        d["token_profile"]="efficient"; changed=True
     d.setdefault("budgets",{})
     for k,v in DEFAULT_BUDGETS.items():
         if k not in d["budgets"]:
@@ -109,16 +116,49 @@ def normalize(d):
             d["usage"][k]=0; changed=True
     return d,changed
 
-def init(run,run_id):
+def _locate_config(run, cwd=None, config_path=None) -> Path | None:
+    if config_path is not None:
+        cp = Path(config_path)
+        if not cp.is_file():
+            die(f"config file missing: {config_path}", 5)
+        return cp
+    if cwd is not None:
+        cp = Path(cwd) / ".gearbox" / "config.md"
+        if cp.is_file():
+            return cp
+    for candidate_run in (Path(run).absolute(), Path(run).resolve()):
+        for anc in candidate_run.parents:
+            if anc.name == ".gearbox" and (anc / "config.md").is_file():
+                return anc / "config.md"
+    return None
+
+def init(run, run_id, *, cwd=None, config_path=None, token_profile=None):
     p=state_path(run)
     if p.exists():
         d=load(p); d,changed=normalize(d)
         if changed:
             d["updated_at"]=int(time.time()); save(p,d)
         return d
+    found_cfg = _locate_config(run, cwd=cwd, config_path=config_path)
+    explicit_tp = token_profile if (token_profile and token_profile != "from-config") else None
+    if found_cfg is not None or explicit_tp is not None:
+        sentinel = found_cfg if found_cfg is not None else (Path(run).absolute() / "__no_gearbox_config__.md")
+        cfg = agy_models.resolve_config(
+            cwd=Path(cwd) if (cwd and found_cfg is not None) else None,
+            config_path=sentinel,
+            token_profile=explicit_tp,
+        )
+        effective_tp = cfg["token_profile"]
+        budgets = {**DEFAULT_BUDGETS, **cfg["budgets"]}
+        quality_profile = cfg["quality_profile"]
+    else:
+        effective_tp = "efficient"
+        budgets = DEFAULT_BUDGETS.copy()
+        quality_profile = "standard"
     d={
         "schema_version":SCHEMA_VERSION,
         "run_id":run_id,
+        "token_profile":effective_tp,
         "status":"ACTIVE",
         "phase":"INTAKE",
         "cycle":0,
@@ -128,13 +168,13 @@ def init(run,run_id):
         "completed":{},
         "pending":[],
         "worktrees":[],
-        "budgets":DEFAULT_BUDGETS.copy(),
+        "budgets":budgets,
         "usage":{"worker_dispatches":0,"gemini_dispatches":0,"review_dispatches":0,"model_escalations":0,"pr_repair_cycles":0},
         "model_policy":{},
         "model_assignments":{},
         "orchestration":{"mode":"delegated-control-plane","product_writes":"workers-only"},
         "repair_findings":{"policy":{"same_strategy_limit":2,"max_attempts_per_finding":5},"items":{}},
-        "quality":{"profile":"standard","plan_path":None,"plan_id":None,"gate_results":{},"experience_bundles":[]},
+        "quality":{"profile":quality_profile,"plan_path":None,"plan_id":None,"gate_results":{},"experience_bundles":[]},
         "context_packets":{},
         "runtime_plans":{"scheduler":None,"verification":None,"coverage":None,"probe":None,"review":None,"quality_depth":None,"readonly_packs":None,"precompute":None,"repo_facts":None,"routing_advice":{}},
         "cache":{"hits":0,"misses":0,"items":[]},
@@ -325,13 +365,22 @@ def self_test():
         assert d["status"]=="ACTIVE" and d["blocker"] is None
         assert d["human_input"]["status"]=="ANSWERED" and d["human_input"]["answers"]=={"mockup-ok":"yes"}
         assert d["human_input"]["response"]=="Looks good" and d["pending"]==[]
+
+        repo=root/"repo_low"
+        (repo/".gearbox").mkdir(parents=True)
+        (repo/".gearbox"/"config.md").write_text("---\ntoken_profile: low\n---\n",encoding="utf-8")
+        d_low=init(repo/".gearbox"/"runs"/"issue-9","issue-9")
+        assert d_low["token_profile"]=="low"
+        assert d_low["quality"]["profile"]=="dev"
+        assert d_low["budgets"]["max_cycles"]==2 and d_low["budgets"]["max_worker_dispatches"]==6
+        assert d_low["budgets"]["max_model_escalations"]==1
     print("PASS: run-state plan approval self-test")
     return 0
 
 def main():
     ap=argparse.ArgumentParser()
     sp=ap.add_subparsers(dest="cmd",required=True)
-    a=sp.add_parser("init"); a.add_argument("--run-dir",required=True); a.add_argument("--run-id",required=True)
+    a=sp.add_parser("init"); a.add_argument("--run-dir",required=True); a.add_argument("--run-id",required=True); a.add_argument("--cwd",type=Path); a.add_argument("--config",type=Path); a.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"]); a.add_argument("--low-token",action="store_true")
     a=sp.add_parser("show"); a.add_argument("--run-dir",required=True)
     a=sp.add_parser("transition"); a.add_argument("--run-dir",required=True); a.add_argument("--phase",required=True); a.add_argument("--status"); a.add_argument("--cycle",type=int)
     a=sp.add_parser("set"); a.add_argument("--run-dir",required=True); a.add_argument("--key",required=True); a.add_argument("--json",required=True)
@@ -356,7 +405,8 @@ def main():
     run=Path(args.run_dir)
     p=state_path(run)
     if args.cmd=="init":
-        d=init(run,args.run_id)
+        tp_arg="low" if args.low_token else args.token_profile
+        d=init(run,args.run_id,cwd=args.cwd,config_path=args.config,token_profile=tp_arg)
         print(json.dumps(d,indent=2))
         return 0
     if not p.exists():

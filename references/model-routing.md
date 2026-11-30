@@ -137,6 +137,7 @@ Example:
 
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/model_router.py" \
+  --cwd . \
   --task-kind feature \
   --risk medium \
   --ambiguity low \
@@ -205,6 +206,7 @@ Example router calls:
 ```bash
 # Claude implementation -> Gemini reviewer
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/review_router.py" \
+  --cwd . \
   --implementation-engine claude \
   --task-tier normal \
   --risk medium \
@@ -212,6 +214,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/review_router.py" \
 
 # Gemini implementation -> Claude reviewer
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/review_router.py" \
+  --cwd . \
   --implementation-engine gemini \
   --task-tier deep \
   --risk high \

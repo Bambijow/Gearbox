@@ -1,7 +1,7 @@
 ---
 name: setup
 description: "Configure Gearbox for the current repository: paths, validation, solution memory, model/effort routing, risk gates, execution budgets, Gemini/Ponytail availability, and resumable run state."
-argument-hint: "[optional setup preferences]"
+argument-hint: "[--low-token] [optional setup preferences]"
 ---
 # Configure Gearbox for this repository
 
@@ -19,7 +19,7 @@ Read `references/capability-routing.md`; for REA setup use `references/rea-integ
 
 ## Model preflight
 
-If the user has not stated a preference, ask once which worker policy to persist: `auto`, `hybrid` (recommended), `claude-heavy`, `gemini-heavy`, `gemini-only`, or `custom`. Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" discover` when `agy` exists to resolve real Hydrogen/Neon/Carbon IDs (never silently fall back to defaults). On Antigravity, Neon orchestrates; never author product code. Read `references/control-plane.md`.
+If the user has not stated a preference, ask once for worker policy (`auto`, `hybrid` recommended, `claude-heavy`, `gemini-heavy`, `gemini-only`, or `custom`) and quota profile (`efficient` default, `low` / `--low-token` for lower-quota subscriptions like Claude Pro / AI Pro, or `strict`). When `low` / `--low-token` is chosen, `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" init-config --cwd . --low-token --write` applies the low-token preset to `.gearbox/config.md`. Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" discover` when `agy` exists to resolve real Hydrogen/Neon/Carbon IDs (never silently fall back to defaults). On Antigravity, Neon orchestrates; never author product code. Read `references/control-plane.md`.
 
 ## Config
 

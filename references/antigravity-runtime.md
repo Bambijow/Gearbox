@@ -19,6 +19,11 @@ Persist the exact returned IDs into `.gearbox/config.md`:
 - `gemini_models.frontier`: Carbon slug
 - `autopilot_runner: agy`
 - `model_policy: gemini-heavy` *(recommended default on Antigravity for Google AI Ultra + Claude Max: keeps orchestration, implementation, verification, simplification, integration, shipping, routine reviews, ordinary architecture, refine UI, and technical quality audits 100% on Gemini; reserves Claude Max for high-risk/security reviews, critical architecture adversarial challenge, and major creative direction)*. Use `hybrid` for strict opposite-provider review on every task, or `gemini-only` when Claude CLI is unavailable on ordinary tasks (critical architecture still blocks without Claude Opus).
+- `token_profile: low` *(optional Low-Token Mode for lower-quota subscriptions such as Google AI Pro + Claude Pro)*: activate during `/gearbox:setup --low-token` or apply directly with:
+  ```bash
+  python3 "${PLUGIN_ROOT}/scripts/agy_models.py" init-config --cwd . --low-token --write
+  ```
+  This sets `quality_profile: dev`, `max_parallel_workers: 1`, `max_cycles: 2`, `context_max_bytes: 6144`, `ponytail: material-only`, `learning_policy: off`, `web_comp_policy: skip`, and tighter dispatch/escalation budgets while preserving Carbon + Claude Opus on critical architecture and critical-risk reviews.
 
 ## 2. Routing Commands
 
@@ -50,7 +55,7 @@ Shared skills reference conceptual Gearbox roles. On Antigravity, execute every 
 | `integrator` | `python3 "${PLUGIN_ROOT}/scripts/gemini_worker.py" --kind integrate --model-tier economy --worktree <wt> --prompt <pkt> --result <out> --cwd . --run-dir <run>` | Mechanical branch/worktree integration |
 | `shipper` | `python3 "${PLUGIN_ROOT}/scripts/gemini_worker.py" --kind ship --model-tier economy --worktree <wt> --prompt <pkt> --result <out> --cwd . --run-dir <run>` | Commit/push/PR publication after PASS |
 | `researcher` / codebase inspection | `gearbox-inspector` subagent | Read-only (`commandExecutionPolicy: off`) |
-| `autopilot` | `python3 "${PLUGIN_ROOT}/scripts/autopilot.py" run <target> --runner agy` | Fresh `agy -p` process per issue with `merge_gate` |
+| `autopilot` | `python3 "${PLUGIN_ROOT}/scripts/autopilot.py" run <target> --runner agy [--low-token]` | Fresh `agy -p` process per issue with `merge_gate` |
 
 ## 4. MCP Capability Preflight & Windows Notes
 

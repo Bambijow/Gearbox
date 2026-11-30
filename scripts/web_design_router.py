@@ -6,6 +6,11 @@ import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+try:
+    from . import agy_models
+except ImportError:
+    import agy_models
+
 ROOT=Path(__file__).resolve().parents[1]
 REGISTRY=ROOT/"orchestration-registry.json"
 AUTO_COMP={"refine":False,"surface":True,"redesign":True}
@@ -65,9 +70,11 @@ def route(
     image_edit_model:str="configured-gemini-image-edit-model",
     creative:bool=False,
     policy:str="hybrid",
+    token_profile:str="efficient",
 )->Route:
     if scope not in AUTO_COMP:
         raise SystemExit(f"unknown web-design scope: {scope}")
+    tp=agy_models.normalize_token_profile(token_profile)
     defaults=_defaults()
     director=dict(defaults["director"]); comp=defaults["comp_generator"]; builder=defaults["builder"]
     review_key="creative" if creative else scope
@@ -93,8 +100,21 @@ def route(
         elif not creative and scope=="redesign":
             reviewer={"engine":"claude","model":"sonnet","effort":"high","agent":reviewer["agent"]}
 
+    if tp=="low" and not creative and scope in {"refine","surface"}:
+        if policy in {"gemini-heavy","gemini-only"}:
+            neon_model="gemini-4-neon-medium" if scope=="refine" else "gemini-4-neon-high"
+            neon_effort="medium" if scope=="refine" else "high"
+            director={"engine":"gemini","model":neon_model,"effort":neon_effort}
+            reviewer={"engine":"gemini","model":neon_model,"effort":neon_effort,"agent":reviewer["agent"]}
+        else:
+            director={"engine":"claude","model":"sonnet","effort":"medium"}
+            if scope=="refine":
+                reviewer={"engine":"claude","model":"haiku","effort":"low","agent":reviewer["agent"]}
+            else:
+                reviewer={"engine":"claude","model":"sonnet","effort":"medium","agent":reviewer["agent"]}
+
     comp_required=comp_policy=="require"
-    auto_comp=True if creative else AUTO_COMP[scope]
+    auto_comp=False if tp=="low" else (True if creative else AUTO_COMP[scope])
     if comp_policy=="skip":
         comp_enabled=False
     elif comp_required:
@@ -105,6 +125,10 @@ def route(
     blocked=bool(comp_required and not image_generation_available)
     blocker="WEB_COMP_BLOCKED: required image-generation path unavailable" if blocked else None
     effort_key="creative" if creative else scope
+    if tp=="low":
+        builder_effort="high" if creative else ("low" if scope=="refine" else "medium")
+    else:
+        builder_effort=builder["effort_by_scope"][effort_key]
 
     return Route(
         task_kind="creative-web" if creative else "web-design",
@@ -116,12 +140,14 @@ def route(
         image_generation_available=image_generation_available,image_generation_model=image_generation_model,image_edit_model=image_edit_model,
         comp_outputs=[{"kind":"desktop","size":"1536x1024"},{"kind":"mobile","size":"1024x1536"}],
         blocked=blocked,blocker=blocker,
-        builder_engine=builder["engine"],builder_model=builder["model"],builder_effort=builder["effort_by_scope"][effort_key],
+        builder_engine=builder["engine"],builder_model=builder["model"],builder_effort=builder_effort,
         reviewer_engine=reviewer["engine"],reviewer_model=reviewer["model"],reviewer_effort=reviewer["effort"],reviewer_agent=reviewer["agent"],
         interaction_gate_required=True,creative_gate_required=creative,
         preferred_director_capabilities=["inspo"],preferred_builder_capabilities=["browser"],preferred_reviewer_capabilities=["browser"],
         inspo_available="inspo" in claude,visual_evidence_available=visual_evidence,
         rationale=(
+            "low-token quota policy: disables automatic raster comps and scales refine/surface direction and review to conserve quota."
+            if tp=="low" else
             "gemini-heavy quota policy: Gemini handles refine and surface reviews; Opus direction is reserved for substantial surface/redesign/creative-web contracts."
             if policy=="gemini-heavy" else
             "gemini-only quota policy: Gemini Neon/Carbon handles direction, build, and rendered review."
@@ -145,6 +171,13 @@ def self_test()->None:
     assert creative.reviewer_model=="claude-opus-5-5" and creative.creative_gate_required
     required=route("surface",[],[],comp_policy="require",image_generation_available=False)
     assert required.blocked and required.blocker and "WEB_COMP_BLOCKED" in required.blocker
+    # low-token checks
+    low_surf_gh=route("surface",[],["browser"],image_generation_available=True,policy="gemini-heavy",token_profile="low")
+    assert not low_surf_gh.comp_enabled and low_surf_gh.director_model=="gemini-4-neon-high" and low_surf_gh.reviewer_model=="gemini-4-neon-high"
+    low_ref_hyb=route("refine",[],["browser"],policy="hybrid",token_profile="low-token")
+    assert low_ref_hyb.director_model=="sonnet" and low_ref_hyb.reviewer_model=="haiku" and low_ref_hyb.builder_effort=="low"
+    low_req=route("surface",[],[],comp_policy="require",image_generation_available=True,token_profile="low")
+    assert low_req.comp_enabled
     print("PASS: web-design-router self-test")
 
 def main()->int:
@@ -153,6 +186,7 @@ def main()->int:
     ap.add_argument("--scope",choices=sorted(AUTO_COMP),default="surface")
     ap.add_argument("--creative",action="store_true")
     ap.add_argument("--policy",choices=("hybrid","gemini-heavy","gemini-only"),default="hybrid")
+    ap.add_argument("--token-profile",choices=("low","low-token","efficient","strict"),default="efficient")
     ap.add_argument("--claude-capability",action="append",default=[])
     ap.add_argument("--gemini-capability",action="append",default=[])
     ap.add_argument("--comp",choices=("auto","require","skip"),default="auto")
@@ -167,7 +201,7 @@ def main()->int:
         args.scope,args.claude_capability,args.gemini_capability,
         comp_policy=args.comp,image_generation_available=args.image_generation_available,
         image_generation_model=args.image_model,image_edit_model=args.image_edit_model,creative=args.creative,
-        policy=args.policy,
+        policy=args.policy,token_profile=args.token_profile,
     )
     if args.json: print(json.dumps(asdict(result),indent=2,ensure_ascii=False))
     else: print(f"{result.task_kind}/{result.scope}: director={result.director_model} comp={'on' if result.comp_enabled else 'off'} builder={result.builder_model} reviewer={result.reviewer_model}")

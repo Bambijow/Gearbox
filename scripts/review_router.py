@@ -31,6 +31,125 @@ def route(args: argparse.Namespace) -> ReviewRoute:
     tier = args.task_tier
     risk = args.risk
     policy = getattr(args, "policy", "hybrid")
+    tp = agy_models.normalize_token_profile(getattr(args, "token_profile", "efficient"))
+
+    if impl not in {"claude", "gemini"}:
+        raise ValueError(f"unsupported implementation engine: {impl}")
+
+    if tp == "low":
+        if policy != "hybrid" and tier == "bounded" and risk == "low":
+            return ReviewRoute(
+                impl,
+                "none",
+                "none",
+                "none",
+                "none",
+                None,
+                "low-token profile: bounded low-risk work skips separate LLM review; orchestrator diff check and deterministic verifier apply",
+            )
+
+        if impl == "claude":
+            if tier == "bounded" or (tier == "normal" and risk == "low"):
+                return ReviewRoute(
+                    impl, "gemini", "economy", args.hydrogen_model, "low", None,
+                    "low-token cross-provider review: bounded/low-risk Claude work checked by Gemini Hydrogen/low",
+                )
+            if tier == "normal":
+                return ReviewRoute(
+                    impl, "gemini", "standard", args.neon_model, "low", None,
+                    "low-token cross-provider review: normal Claude work checked by Gemini Neon/low",
+                )
+            if tier == "deep":
+                eff = "high" if risk == "critical" else "medium"
+                return ReviewRoute(
+                    impl, "gemini", "standard", args.neon_model, eff, None,
+                    f"low-token cross-provider review: deep Claude work checked by Gemini Neon/{eff}",
+                )
+            eff = "high" if risk == "critical" else "medium"
+            return ReviewRoute(
+                impl, "gemini", "frontier", args.carbon_model, eff, None,
+                f"low-token cross-provider review: exceptional Claude work checked by Gemini Carbon/{eff}",
+            )
+
+        # impl == "gemini"
+        if policy == "gemini-only":
+            if tier == "bounded" or (tier == "normal" and risk in {"low", "medium"}):
+                return ReviewRoute(
+                    impl, "gemini", "economy", args.hydrogen_model, "low", None,
+                    "low-token gemini-only review: routine work checked by fresh Gemini Hydrogen/low",
+                )
+            if tier == "normal":
+                return ReviewRoute(
+                    impl, "gemini", "standard", args.neon_model, "high", None,
+                    "low-token gemini-only review: high/critical normal work checked by fresh Gemini Neon/high",
+                )
+            if tier == "deep":
+                if risk == "critical":
+                    return ReviewRoute(
+                        impl, "gemini", "frontier", args.carbon_model, "high", None,
+                        "low-token gemini-only review: critical deep work checked by fresh Gemini Carbon/high",
+                    )
+                return ReviewRoute(
+                    impl, "gemini", "standard", args.neon_model, "high", None,
+                    "low-token gemini-only review: non-critical deep work stays on fresh Gemini Neon/high",
+                )
+            eff = "high" if risk == "critical" else "medium"
+            return ReviewRoute(
+                impl, "gemini", "frontier", args.carbon_model, eff, None,
+                f"low-token gemini-only review: exceptional work checked by fresh Gemini Carbon/{eff}",
+            )
+
+        if policy == "gemini-heavy":
+            if tier == "bounded" or (tier == "normal" and risk in {"low", "medium"}):
+                return ReviewRoute(
+                    impl, "gemini", "economy", args.hydrogen_model, "low", None,
+                    "low-token gemini-heavy review: routine work checked by fresh Gemini Hydrogen/low",
+                )
+            if tier == "normal":
+                if risk == "high":
+                    return ReviewRoute(
+                        impl, "claude", "economy", args.haiku_model, "low", "task-reviewer-low",
+                        "low-token gemini-heavy review: high-risk normal work checked by Claude Haiku/low",
+                    )
+                return ReviewRoute(
+                    impl, "claude", "standard", args.sonnet_model, "medium", "task-reviewer",
+                    "low-token gemini-heavy review: critical normal work checked by Claude Sonnet/medium",
+                )
+            if tier == "deep":
+                if risk == "critical":
+                    return ReviewRoute(
+                        impl, "claude", "deep", args.opus_model, "high", "task-reviewer-high",
+                        "low-token gemini-heavy review: critical deep work keeps Claude Opus/high",
+                    )
+                return ReviewRoute(
+                    impl, "gemini", "standard", args.neon_model, "high", None,
+                    "low-token gemini-heavy review: non-critical deep work checked by fresh Gemini Neon/high",
+                )
+            if risk == "critical":
+                return ReviewRoute(
+                    impl, "claude", "deep", args.opus_model, "high", "task-reviewer-high",
+                    "low-token gemini-heavy review: critical exceptional work checked by Claude Opus/high",
+                )
+            return ReviewRoute(
+                impl, "claude", "standard", args.sonnet_model, "high", "task-reviewer-high",
+                "low-token gemini-heavy review: non-critical exceptional work checked by Claude Sonnet/high",
+            )
+
+        # policy == "hybrid" (preserve cross-provider invariant!)
+        if tier == "bounded" or (tier == "normal" and risk == "low"):
+            return ReviewRoute(
+                impl, "claude", "economy", args.haiku_model, "low", "task-reviewer-low",
+                "low-token hybrid cross-provider review: bounded/low-risk Gemini work checked by Claude Haiku/low",
+            )
+        if tier == "normal" or (tier == "deep" and risk != "critical"):
+            return ReviewRoute(
+                impl, "claude", "standard", args.sonnet_model, "medium", "task-reviewer",
+                "low-token hybrid cross-provider review: normal/non-critical deep Gemini work checked by Claude Sonnet/medium",
+            )
+        return ReviewRoute(
+            impl, "claude", "deep", args.opus_model, "high", "task-reviewer-high",
+            "low-token hybrid cross-provider review: critical deep/exceptional Gemini work checked by Claude Opus/high",
+        )
 
     if impl == "claude":
         if tier == "bounded":
@@ -46,51 +165,48 @@ def route(args: argparse.Namespace) -> ReviewRoute:
         return ReviewRoute(impl, "gemini", "frontier", args.carbon_model, effort, None,
                            "cross-provider review: exceptional Claude work receives an independent Gemini Carbon review")
 
-    if impl == "gemini":
-        if policy == "gemini-only":
-            if tier == "bounded":
-                return ReviewRoute(impl, "gemini", "economy", args.hydrogen_model, "low", None,
-                                   "gemini-only fresh review: bounded Gemini work checked by fresh Gemini Hydrogen/low")
-            if tier == "normal":
-                return ReviewRoute(impl, "gemini", "standard", args.neon_model, "high", None,
-                                   "gemini-only fresh review: normal Gemini work checked by fresh Gemini Neon/high")
-            return ReviewRoute(impl, "gemini", "frontier", args.carbon_model, "high", None,
-                               "gemini-only fresh review: deep/exceptional Gemini work checked by fresh Gemini Carbon/high")
-
-        if policy == "gemini-heavy":
-            # Save Claude Max quota: keep routine bounded/normal low-medium reviews on fresh Gemini,
-            # and reserve Claude for high-risk, deep, or exceptional reviews.
-            if tier == "bounded":
-                return ReviewRoute(impl, "gemini", "economy", args.hydrogen_model, "low", None,
-                                   "gemini-heavy quota policy: bounded review stays on fresh Gemini Hydrogen/low")
-            if tier == "normal" and risk in {"low", "medium"}:
-                return ReviewRoute(impl, "gemini", "standard", args.neon_model, "high", None,
-                                   "gemini-heavy quota policy: ordinary normal review stays on fresh Gemini Neon/high")
-            if tier == "normal":
-                return ReviewRoute(impl, "claude", "standard", args.sonnet_model, "medium", "task-reviewer",
-                                   "gemini-heavy quota policy: high/critical risk normal work escalates review to Claude Sonnet")
-            if tier == "deep":
-                if risk == "critical":
-                    return ReviewRoute(impl, "claude", "deep", args.opus_model, "high", "task-reviewer-high",
-                                       "gemini-heavy quota policy: critical deep work escalates review to Claude Opus/high")
-                return ReviewRoute(impl, "claude", "standard", args.sonnet_model, "high", "task-reviewer-high",
-                                   "gemini-heavy quota policy: deep work escalates review to Claude Sonnet/high")
-            return ReviewRoute(impl, "claude", "deep", args.opus_model, "xhigh", "task-reviewer-xhigh",
-                               "gemini-heavy quota policy: exceptional work escalates review to Claude Opus/xhigh")
-
+    if policy == "gemini-only":
         if tier == "bounded":
-            return ReviewRoute(impl, "claude", "economy", args.haiku_model, "low", "task-reviewer-low",
-                               "hybrid cross-provider review: bounded Gemini work is checked by Claude Haiku/low")
+            return ReviewRoute(impl, "gemini", "economy", args.hydrogen_model, "low", None,
+                               "gemini-only fresh review: bounded Gemini work checked by fresh Gemini Hydrogen/low")
+        if tier == "normal":
+            return ReviewRoute(impl, "gemini", "standard", args.neon_model, "high", None,
+                               "gemini-only fresh review: normal Gemini work checked by fresh Gemini Neon/high")
+        return ReviewRoute(impl, "gemini", "frontier", args.carbon_model, "high", None,
+                           "gemini-only fresh review: deep/exceptional Gemini work checked by fresh Gemini Carbon/high")
+
+    if policy == "gemini-heavy":
+        # Save Claude Max quota: keep routine bounded/normal low-medium reviews on fresh Gemini,
+        # and reserve Claude for high-risk, deep, or exceptional reviews.
+        if tier == "bounded":
+            return ReviewRoute(impl, "gemini", "economy", args.hydrogen_model, "low", None,
+                               "gemini-heavy quota policy: bounded review stays on fresh Gemini Hydrogen/low")
+        if tier == "normal" and risk in {"low", "medium"}:
+            return ReviewRoute(impl, "gemini", "standard", args.neon_model, "high", None,
+                               "gemini-heavy quota policy: ordinary normal review stays on fresh Gemini Neon/high")
         if tier == "normal":
             return ReviewRoute(impl, "claude", "standard", args.sonnet_model, "medium", "task-reviewer",
-                               "hybrid cross-provider review: normal Gemini work is checked by Claude Sonnet/medium")
+                               "gemini-heavy quota policy: high/critical risk normal work escalates review to Claude Sonnet")
         if tier == "deep":
-            return ReviewRoute(impl, "claude", "deep", args.opus_model, "high", "task-reviewer-high",
-                               "hybrid cross-provider review: deep Gemini work is checked by Claude Opus/high")
+            if risk == "critical":
+                return ReviewRoute(impl, "claude", "deep", args.opus_model, "high", "task-reviewer-high",
+                                   "gemini-heavy quota policy: critical deep work escalates review to Claude Opus/high")
+            return ReviewRoute(impl, "claude", "standard", args.sonnet_model, "high", "task-reviewer-high",
+                               "gemini-heavy quota policy: deep work escalates review to Claude Sonnet/high")
         return ReviewRoute(impl, "claude", "deep", args.opus_model, "xhigh", "task-reviewer-xhigh",
-                           "hybrid cross-provider review: exceptional Gemini work is checked by Claude Opus/xhigh")
+                           "gemini-heavy quota policy: exceptional work escalates review to Claude Opus/xhigh")
 
-    raise ValueError(f"unsupported implementation engine: {impl}")
+    if tier == "bounded":
+        return ReviewRoute(impl, "claude", "economy", args.haiku_model, "low", "task-reviewer-low",
+                           "hybrid cross-provider review: bounded Gemini work is checked by Claude Haiku/low")
+    if tier == "normal":
+        return ReviewRoute(impl, "claude", "standard", args.sonnet_model, "medium", "task-reviewer",
+                           "hybrid cross-provider review: normal Gemini work is checked by Claude Sonnet/medium")
+    if tier == "deep":
+        return ReviewRoute(impl, "claude", "deep", args.opus_model, "high", "task-reviewer-high",
+                           "hybrid cross-provider review: deep Gemini work is checked by Claude Opus/high")
+    return ReviewRoute(impl, "claude", "deep", args.opus_model, "xhigh", "task-reviewer-xhigh",
+                       "hybrid cross-provider review: exceptional Gemini work is checked by Claude Opus/xhigh")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -99,6 +215,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--task-tier", default="normal", choices=sorted(TIERS))
     p.add_argument("--risk", default="medium", choices=sorted(RISKS))
     p.add_argument("--policy", default="hybrid", choices=["hybrid", "gemini-heavy", "gemini-only", "from-config"])
+    p.add_argument("--token-profile", default="from-config", choices=["low", "low-token", "efficient", "strict", "from-config"])
     p.add_argument("--escalated", action="store_true")
     p.add_argument("--cwd", type=Path)
     p.add_argument("--config", type=Path)
@@ -114,7 +231,14 @@ def parser() -> argparse.ArgumentParser:
 
 
 def _apply_defaults(args: argparse.Namespace) -> argparse.Namespace:
-    cfg = agy_models.resolve_config(args.cwd, args.config) if (args.cwd or args.config) else None
+    req_tp = getattr(args, "token_profile", "from-config")
+    cfg = agy_models.resolve_config(args.cwd, args.config, token_profile=req_tp) if (args.cwd or args.config) else None
+    if req_tp and req_tp != "from-config":
+        args.token_profile = agy_models.normalize_token_profile(req_tp)
+    elif cfg:
+        args.token_profile = cfg["token_profile"]
+    else:
+        args.token_profile = "efficient"
     g = cfg["gemini_models"] if cfg else agy_models.DEFAULT_GEMINI_MODELS
     c = cfg["claude_models"] if cfg else {"fast": "haiku", "standard": "sonnet", "deep": "opus"}
     if args.policy == "from-config":
@@ -144,6 +268,14 @@ def self_test() -> None:
         (["--implementation-engine", "gemini", "--task-tier", "normal", "--risk", "medium", "--policy", "gemini-heavy"], "gemini", "gemini-4-neon-medium", "high", None),
         (["--implementation-engine", "gemini", "--task-tier", "deep", "--risk", "high", "--policy", "gemini-heavy"], "claude", "sonnet", "high", "task-reviewer-high"),
         (["--implementation-engine", "gemini", "--task-tier", "deep", "--risk", "critical", "--policy", "gemini-heavy"], "claude", "opus", "high", "task-reviewer-high"),
+        # low-token profile cases
+        (["--token-profile", "low", "--implementation-engine", "gemini", "--task-tier", "bounded", "--risk", "low", "--policy", "gemini-heavy"], "none", "none", "none", None),
+        (["--token-profile", "low", "--implementation-engine", "gemini", "--task-tier", "bounded", "--risk", "low", "--policy", "hybrid"], "claude", "haiku", "low", "task-reviewer-low"),
+        (["--token-profile", "low", "--implementation-engine", "gemini", "--task-tier", "normal", "--risk", "medium", "--policy", "gemini-heavy"], "gemini", "gemini-4-hydrogen-low", "low", None),
+        (["--token-profile", "low", "--implementation-engine", "gemini", "--task-tier", "deep", "--risk", "high", "--policy", "gemini-heavy"], "gemini", "gemini-4-neon-medium", "high", None),
+        (["--token-profile", "low", "--implementation-engine", "gemini", "--task-tier", "deep", "--risk", "critical", "--policy", "gemini-heavy"], "claude", "opus", "high", "task-reviewer-high"),
+        (["--token-profile", "low", "--implementation-engine", "gemini", "--task-tier", "deep", "--risk", "high", "--policy", "hybrid"], "claude", "sonnet", "medium", "task-reviewer"),
+        (["--token-profile", "low", "--implementation-engine", "claude", "--task-tier", "normal", "--risk", "medium"], "gemini", "gemini-4-neon-medium", "low", None),
     ]
     for argv, engine, model, effort, agent in cases:
         r = route(_apply_defaults(p.parse_args(argv)))

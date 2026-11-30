@@ -15,6 +15,7 @@ GUARDED_COMMANDS = {
     "issue", "loop", "flow", "brainstorm", "resume", "continue-pr", "reverse", "autopilot"
 }
 APPROVED_SCRIPTS = {
+    "agy_models.py", "gemini_claude_router.py",
     "reconstruction.py", "run_state.py", "issue_preflight.py", "model_router.py", "review_router.py", "final_review_router.py", "gemini_worker.py", "claude_review_worker.py",
     "evidence.py", "worktree_manager.py", "orchestrator_guard.py", "migrate_legacy.py",
     "redact.py", "pr_report_guard.py", "pr_body_guard.py",
@@ -236,6 +237,8 @@ def self_test() -> int:
     assert _bash_allowed("git diff --stat")[0]
     assert _bash_allowed("gh issue view 12 --json title,body")[0]
     assert _bash_allowed('python3 "${CLAUDE_PLUGIN_ROOT}/scripts/run_state.py" show --run-dir .gearbox/runs/x')[0]
+    assert _bash_allowed('python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" resolve --cwd .')[0]
+    assert _bash_allowed('python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gemini_claude_router.py" --self-test')[0]
     assert not _bash_allowed("npm test")[0]
     assert not _bash_allowed("git add .")[0]
     assert not _bash_allowed("git status && echo hacked > app.py")[0]

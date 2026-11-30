@@ -17,11 +17,17 @@ from scripts import (
     build_antigravity,
     capabilities,
     claude_review_worker,
+    context_compiler,
     gemini_claude_router,
     gemini_worker,
     model_router,
+    precompute,
+    product_quality_router,
+    review_plan,
     review_router,
     route_task,
+    run_state,
+    web_design_router,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -384,6 +390,347 @@ class AntigravityBundleTests(unittest.TestCase):
             fm = model_3d_skill.split("---", 2)[1]
             self.assertNotIn("claude-opus", fm)
             self.assertIn("references/antigravity-runtime.md", (out / "agents" / "gearbox-orchestrator.md").read_text(encoding="utf-8"))
+
+
+class LowTokenModeTests(unittest.TestCase):
+    def test_init_config_low_token_preserves_custom_fields_and_writes_gitignore(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / ".gearbox"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.md").write_text(
+                "---\n"
+                "specs_dir: custom/specs\n"
+                "plans_dir: custom/plans\n"
+                "gemini_models:\n"
+                "  economy: hydro-pro-low\n"
+                "  standard: neon-pro-med\n"
+                "  deep: neon-pro-high\n"
+                "  frontier: carbon-pro-high\n"
+                "claude_models:\n"
+                "  fast: haiku-pro\n"
+                "  standard: sonnet-pro\n"
+                "  deep: opus-pro\n"
+                "test_commands:\n"
+                "  - pytest -q\n"
+                "---\n\n"
+                "# Team notes\nKeep custom body.\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "agy_models.py"),
+                    "init-config", "--cwd", str(root), "--low-token", "--write",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            out = json.loads(proc.stdout)
+            self.assertTrue(out["ok"])
+            self.assertTrue(out["written"])
+            self.assertEqual(out["token_profile"], "low")
+            written_text = (cfg_dir / "config.md").read_text(encoding="utf-8")
+            self.assertIn("specs_dir: custom/specs", written_text)
+            self.assertIn("pytest -q", written_text)
+            self.assertIn("# Team notes", written_text)
+            gitignore = (cfg_dir / ".gitignore").read_text(encoding="utf-8")
+            self.assertIn("runs/", gitignore)
+            self.assertIn("diagnostics/", gitignore)
+
+            resolved = agy_models.resolve_config(root)
+            self.assertEqual(resolved["token_profile"], "low")
+            self.assertEqual(resolved["quality_profile"], "dev")
+            self.assertEqual(resolved["max_parallel_workers"], 1)
+            self.assertEqual(resolved["max_cycles"], 2)
+            self.assertEqual(resolved["learning_policy"], "off")
+            self.assertEqual(resolved["ponytail"], "material-only")
+            self.assertEqual(resolved["web_comp_policy"], "skip")
+            self.assertEqual(resolved["context_max_bytes"], 6144)
+            self.assertEqual(resolved["budgets"]["max_worker_dispatches"], 6)
+            self.assertEqual(resolved["budgets"]["max_model_escalations"], 1)
+            self.assertEqual(resolved["gemini_models"]["economy"], "hydro-pro-low")
+
+            # Alias low-token + explicit budget override in config
+            (cfg_dir / "config.md").write_text(
+                "---\ntoken_profile: low-token\nbudget:\n  max_worker_dispatches: 8\n---\n",
+                encoding="utf-8",
+            )
+            resolved_alias = agy_models.resolve_config(root)
+            self.assertEqual(resolved_alias["token_profile"], "low")
+            self.assertEqual(resolved_alias["quality_profile"], "dev")
+            self.assertEqual(resolved_alias["budgets"]["max_worker_dispatches"], 8)
+            self.assertEqual(resolved_alias["budgets"]["max_review_dispatches"], 6)
+
+    def test_run_state_init_applies_low_token_budgets_from_repo_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Plain init without .gearbox/config.md keeps exact legacy defaults
+            plain = run_state.init(root / "plain_run", "plain")
+            self.assertEqual(plain["token_profile"], "efficient")
+            self.assertEqual(plain["quality"]["profile"], "standard")
+            self.assertEqual(plain["budgets"]["max_worker_dispatches"], 10)
+
+            # Repo initialized with low-token mode automatically configures .gearbox/runs/<id>
+            repo = root / "low_repo"
+            repo.mkdir()
+            agy_models.init_config(repo, token_profile="low", write=True)
+            state = run_state.init(repo / ".gearbox" / "runs" / "issue-42", "issue-42")
+            self.assertEqual(state["token_profile"], "low")
+            self.assertEqual(state["quality"]["profile"], "dev")
+            self.assertEqual(state["budgets"]["max_cycles"], 2)
+            self.assertEqual(state["budgets"]["max_worker_dispatches"], 6)
+            self.assertEqual(state["budgets"]["max_gemini_dispatches"], 6)
+            self.assertEqual(state["budgets"]["max_review_dispatches"], 6)
+            self.assertEqual(state["budgets"]["max_model_escalations"], 1)
+            self.assertEqual(state["budgets"]["max_pr_repair_cycles"], 2)
+
+    def test_low_token_routing_and_critical_safety_preservation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agy_models.init_config(root, token_profile="low", model_policy="gemini-heavy", write=True)
+
+            # 1. Low-risk feature -> Hydrogen + no separate LLM review in gemini-heavy, but Claude Haiku in hybrid
+            low_feat = gemini_claude_router.route(
+                "feature", risk="low", complexity="medium", claude=False, policy="from-config", cwd=root
+            )
+            self.assertEqual(low_feat["token_profile"], "low")
+            self.assertEqual(low_feat["model"], "gemini-4-hydrogen-low")
+            self.assertIsNone(low_feat["review_provider"])
+            self.assertFalse(low_feat["independent_review"])
+
+            low_feat_hyb = gemini_claude_router.route(
+                "feature", risk="low", complexity="medium", policy="hybrid", cwd=root
+            )
+            self.assertEqual(low_feat_hyb["model"], "gemini-4-hydrogen-low")
+            self.assertEqual(low_feat_hyb["review_provider"], "claude")
+            self.assertEqual(low_feat_hyb["review_model"], "haiku")
+            self.assertTrue(low_feat_hyb["independent_review"])
+            low_feat_hyb_blocked = gemini_claude_router.route(
+                "feature", risk="low", complexity="medium", claude=False, policy="hybrid", cwd=root
+            )
+            self.assertEqual(low_feat_hyb_blocked["status"], "BLOCKED")
+
+            # 2. Ordinary medium feature -> Neon + Hydrogen review (gemini-heavy) or Haiku (hybrid)
+            med_gh = gemini_claude_router.route(
+                "feature", risk="medium", complexity="medium", claude=False, policy="from-config", cwd=root
+            )
+            self.assertEqual(med_gh["model"], "gemini-4-neon-medium")
+            self.assertEqual(med_gh["review_provider"], "gemini")
+            self.assertEqual(med_gh["review_model"], "gemini-4-hydrogen-low")
+
+            med_hyb = gemini_claude_router.route(
+                "feature", risk="medium", complexity="medium", policy="hybrid", cwd=root
+            )
+            self.assertEqual(med_hyb["review_provider"], "claude")
+            self.assertEqual(med_hyb["review_model"], "haiku")
+
+            # 3. Critical architecture NEVER downgrades: still Carbon + Opus, still BLOCKED if claude=False
+            crit_ok = gemini_claude_router.route(
+                "architecture", risk="critical", claude=True, policy="from-config", cwd=root
+            )
+            self.assertEqual(crit_ok["status"], "READY")
+            self.assertEqual(crit_ok["model"], "gemini-4-carbon-high")
+            self.assertEqual(crit_ok["review_provider"], "claude")
+            self.assertEqual(crit_ok["review_model"], "claude-opus-5-5")
+
+            crit_blocked = gemini_claude_router.route(
+                "architecture", risk="critical", claude=False, policy="from-config", cwd=root
+            )
+            self.assertEqual(crit_blocked["status"], "BLOCKED")
+
+            high_comp_arch = gemini_claude_router.route(
+                "domain-modeling", complexity="high", claude=False, policy="from-config", cwd=root
+            )
+            self.assertEqual(high_comp_arch["status"], "BLOCKED")
+            self.assertEqual(high_comp_arch["model"], "gemini-4-carbon-high")
+
+            # 4. Critical security review keeps Claude Opus
+            crit_sec = gemini_claude_router.route(
+                "security", risk="critical", claude=True, policy="from-config", cwd=root
+            )
+            self.assertEqual(crit_sec["model"], "gemini-4-neon-high")
+            self.assertEqual(crit_sec["review_provider"], "claude")
+            self.assertEqual(crit_sec["review_model"], "claude-opus-5-5")
+
+            # 5. model_router & review_router honor low-token config via --cwd
+            mr_bounded = model_router.route(model_router._apply_defaults(
+                model_router.parser().parse_args(["--task-kind", "feature", "--risk", "low", "--cwd", str(root)])
+            ))
+            self.assertEqual(mr_bounded.tier, "bounded")
+            self.assertEqual(mr_bounded.model, "gemini-4-hydrogen-low")
+            self.assertEqual(mr_bounded.effort, "low")
+
+            rr_skip = review_router.route(review_router._apply_defaults(
+                review_router.parser().parse_args([
+                    "--implementation-engine", "gemini", "--task-tier", "bounded", "--risk", "low",
+                    "--policy", "from-config", "--cwd", str(root),
+                ])
+            ))
+            self.assertEqual(rr_skip.review_engine, "none")
+
+            rr_hyb = review_router.route(review_router._apply_defaults(
+                review_router.parser().parse_args([
+                    "--implementation-engine", "gemini", "--task-tier", "bounded", "--risk", "low",
+                    "--policy", "hybrid", "--cwd", str(root),
+                ])
+            ))
+            self.assertEqual(rr_hyb.review_engine, "claude")
+            self.assertEqual(rr_hyb.model, "haiku")
+
+            # 6. Specialist routes: web-design skips auto comps & avoids Carbon on surface; a11y-audit scales down without redundant reviewer
+            web_low = route_task.route_task(
+                "web-design", [], ["browser"], scope="surface",
+                image_generation_available=True, policy="from-config", cwd=root,
+            )
+            self.assertEqual(web_low["token_profile"], "low")
+            self.assertFalse(web_low["route"]["comp_enabled"])
+            self.assertEqual(web_low["route"]["director_model"], "gemini-4-neon-high")
+            self.assertEqual(web_low["route"]["reviewer_model"], "gemini-4-neon-high")
+
+            a11y_low = route_task.route_task("a11y-audit", [], [], policy="from-config", cwd=root)
+            self.assertEqual(a11y_low["route"]["owner_model"], "gemini-4-neon-medium")
+            self.assertIsNone(a11y_low["route"]["reviewer_engine"])
+
+            a11y_gcr = gemini_claude_router.route("a11y-audit", claude=False, policy="from-config", cwd=root)
+            self.assertEqual(a11y_gcr["status"], "READY")
+            self.assertIsNone(a11y_gcr["review_provider"])
+            self.assertIsNone(a11y_gcr["review_model"])
+            self.assertFalse(a11y_gcr["independent_review"])
+
+    def test_init_config_surgical_idempotency_preserves_nested_yaml_comments_and_quotes(self):
+        import yaml
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_dir = root / ".gearbox"
+            cfg_dir.mkdir()
+            rich_cfg = (
+                "---\n"
+                "# Repository config --- keep dashes in comment\n"
+                "specs_dir: \"[core]/specs\" # bracketed path\n"
+                "plans_dir: docs/plans\n"
+                "model_policy: hybrid # keep policy unless overridden\n"
+                "test_commands:\n"
+                "  - \"pytest -k \\\"auth: login\\\"\"\n"
+                "risk_policy:\n"
+                "  auth: high\n"
+                "  destructive_migration: critical\n"
+                "human_gate:\n"
+                "  - destructive_migration\n"
+                "  - production_config\n"
+                "verification_catalog:\n"
+                "  checks:\n"
+                "    - id: auth-suite\n"
+                "      kind: test\n"
+                "      command: \"pytest -k \\\"auth: login\\\"\"\n"
+                "      surfaces: [backend, auth]\n"
+                "---\n\n"
+                "## Operational Notes\nPreserve `---` inside markdown body.\n"
+            )
+            (cfg_dir / "config.md").write_text(rich_cfg, encoding="utf-8")
+
+            first = agy_models.init_config(root, token_profile="low-token", write=True)
+            second = agy_models.init_config(root, token_profile="low", write=True)
+            self.assertEqual(first["preview"], second["preview"])
+
+            fm_lines, body = agy_models._split_frontmatter(second["preview"])
+            self.assertIsNotNone(fm_lines)
+            parsed_yaml = yaml.safe_load("\n".join(fm_lines))
+            self.assertEqual(parsed_yaml["specs_dir"], "[core]/specs")
+            self.assertEqual(parsed_yaml["model_policy"], "hybrid")
+            self.assertEqual(parsed_yaml["token_profile"], "low")
+            self.assertEqual(parsed_yaml["learning_policy"], "off")
+            self.assertEqual(parsed_yaml["test_commands"], ['pytest -k "auth: login"'])
+            self.assertEqual(parsed_yaml["risk_policy"]["destructive_migration"], "critical")
+            self.assertEqual(parsed_yaml["human_gate"], ["destructive_migration", "production_config"])
+            self.assertEqual(parsed_yaml["verification_catalog"]["checks"][0]["id"], "auth-suite")
+            self.assertEqual(parsed_yaml["verification_catalog"]["checks"][0]["command"], 'pytest -k "auth: login"')
+            self.assertIn("# Repository config --- keep dashes in comment", second["preview"])
+            self.assertIn("Preserve `---` inside markdown body.", body)
+
+            resolved = agy_models.resolve_config(root)
+            self.assertEqual(resolved["model_policy"], "hybrid")
+            self.assertEqual(resolved["token_profile"], "low")
+            self.assertEqual(resolved["learning_policy"], "off")
+
+    def test_low_token_context_compiler_review_plan_and_precompute(self):
+        descriptor = {
+            "role": "worker",
+            "outcome": "bounded change",
+            "spec_slice": ["S1"],
+            "task": "implement x",
+            "required_capabilities": [],
+            "ownership": ["src/x.py"],
+            "verify": ["pytest"],
+            "output_contract": "diff and evidence",
+            "pointers": [f"docs/p{i}.md" for i in range(10)],
+            "dependencies": [f"dep-{i}" for i in range(8)],
+            "review_focus": ["R1", "R2", "R3", "R4", "R5"],
+        }
+        pkt, manifest = context_compiler.compile_packet(descriptor, token_profile="low")
+        self.assertEqual(manifest["token_profile"], "low")
+        self.assertEqual(manifest["max_bytes"], 6144)
+        self.assertEqual(manifest["pointer_count"], 6)
+        self.assertIn("- R3", pkt)
+        self.assertNotIn("- R4", pkt)
+
+        # Explicit token_profile="efficient" overrides data["token_profile"]="low"
+        pkt_eff, manifest_eff = context_compiler.compile_packet(
+            {**descriptor, "token_profile": "low"}, token_profile="efficient"
+        )
+        self.assertEqual(manifest_eff["token_profile"], "efficient")
+        self.assertEqual(manifest_eff["max_bytes"], 12288)
+        self.assertEqual(manifest_eff["pointer_count"], 10)
+        self.assertIn("- R5", pkt_eff)
+
+        # precompute auto-applies token_profile: low and custom models from repo_root/.gearbox/config.md
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            (repo / ".gearbox").mkdir(parents=True)
+            (repo / ".gearbox" / "config.md").write_text(
+                "---\n"
+                "model_policy: gemini-heavy\n"
+                "token_profile: low\n"
+                "gemini_models:\n"
+                "  economy: hydro-custom\n"
+                "  standard: neon-med-custom\n"
+                "  deep: neon-high-custom\n"
+                "  frontier: carbon-custom\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            pre = precompute.precompute(
+                {
+                    "repo_root": str(repo),
+                    "task_kind": "web-design",
+                    "risk": "low",
+                    "expected_paths": ["src/ui/Card.tsx"],
+                    "dag": {"tasks": [
+                        {"id": "T1", "status": "READY", "dependencies": [], "owned_paths": ["src/a"], "risk": "low"},
+                        {"id": "T2", "status": "READY", "dependencies": [], "owned_paths": ["src/b"], "risk": "low"},
+                    ]},
+                    "route_requests": [{
+                        "task_kind": "web-design",
+                        "scope": "surface",
+                        "image_generation_available": True,
+                        "claude_capabilities": [],
+                        "gemini_capabilities": ["browser"],
+                    }],
+                    "context_descriptors": [{"id": "T1", "data": descriptor}],
+                },
+                root / "artifacts",
+            )
+            self.assertEqual(pre["token_profile"], "low")
+            self.assertEqual(pre["quality_plan"]["quality_profile"], "dev")
+            self.assertEqual(len(pre["scheduler"]["dispatch_units"]), 1)
+            self.assertFalse(pre["routes"][0]["route"]["comp_enabled"])
+            self.assertEqual(pre["routes"][0]["route"]["builder_model"], "neon-med-custom")
+            self.assertEqual(pre["routes"][0]["route"]["director_model"], "neon-high-custom")
+            self.assertEqual(pre["context_packets"][0]["manifest"]["max_bytes"], 6144)
+            fused = [d for d in pre["review_plan"]["dispatches"] if d["kind"] == "fused-gates"]
+            self.assertEqual(len(fused), 1)
+            self.assertEqual(fused[0]["provider"], "gemini")
+            self.assertEqual(fused[0]["model"], "neon-med-custom")
+            self.assertEqual(fused[0]["effort"], "medium")
 
 
 if __name__ == "__main__":

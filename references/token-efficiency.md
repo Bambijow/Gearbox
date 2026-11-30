@@ -139,3 +139,43 @@ Do not scan the entire `docs/solutions/` corpus during normal issue loops. `/cle
 ## Route model spend per task
 
 Use `references/model-routing.md`. Record model/effort in the DAG and escalate only on evidence. Reusing a stronger model for every task is not the efficient profile.
+
+## Low-token mode (token_profile: low)
+
+For lower-quota subscriptions (such as Claude Pro or Google AI Pro), Gearbox supports `token_profile: low` (alias `low-token`).
+
+### Activation at init or per run
+
+- **At repository initialization**: run `/gearbox:setup --low-token` (or select `low` when prompted during `/gearbox:setup`), or apply the preset deterministically:
+  ```bash
+  python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" init-config --cwd . --low-token --write
+  ```
+- **Per-run override**: pass `--token-profile low` (or `--low-token` where supported) to `/gearbox:issue`, `/gearbox:loop`, `scripts/autopilot.py`, `scripts/run_state.py init`, and the routing/compilation helpers.
+
+### Preset defaults in `.gearbox/config.md`
+
+When `token_profile: low` (or `low-token`) is active and not explicitly overridden:
+
+- `quality_profile: dev`
+- `max_parallel_workers: 1`
+- `max_cycles: 2`
+- `context_max_bytes: 6144` (initial caps tightened to 6 context pointers, 4 dependency notes, and 3 `review_focus` items)
+- `ponytail: material-only` (skip cosmetic post-integration simplification passes)
+- `learning_policy: off` (no post-PASS `knowledge-curator` dispatch on routine issues)
+- `web_comp_policy: skip` (skip automatic desktop/mobile raster comp generation unless `--comp require` is explicitly requested)
+- Execution budgets: `max_worker_dispatches: 6`, `max_gemini_dispatches: 6`, `max_review_dispatches: 6`, `max_model_escalations: 1`, `max_pr_repair_cycles: 2`
+
+### Routing and review scaling
+
+- **Economy implementation**: `model_router.py` and `gemini_claude_router.py` broaden Gemini Hydrogen (`economy`, low effort) coverage for cheap and bounded low-risk tasks, keep ordinary coding on Neon with conservative effort, and require stronger failure evidence (`failed_attempts >= 2` and `score >= 9`) before escalating to Carbon.
+- **Task reviews**: under `gemini-heavy` / `gemini-only`, bounded low-risk tasks skip a separate LLM task-review dispatch (`review_engine: none`) while preserving central orchestrator diff inspection and the deterministic `verifier` gate; ordinary reviews use Hydrogen/low. Under `hybrid`, cross-provider review is preserved on every task using Haiku/low (`bounded` and low-risk `normal`) or Sonnet/medium (`normal` and non-critical `deep`).
+- **Specialist and fused gates**: non-creative `refine`/`surface` web design, technical product-quality audits (`a11y-audit`, `visual-regression`, `content-design`, `experience-perf`, `design-system`), creative direction, and fused low/medium UI gate packs scale down to Neon/medium-high or Haiku/Sonnet without redundant second review passes.
+
+### Preserved safety invariants
+
+Low-token mode cuts redundant spend, never safety gates:
+
+- **Critical architecture (`risk=critical` or `complexity=high`)** still routes primary design to Gemini Carbon (`frontier`) with a mandatory independent Claude Opus (`deep`) adversarial review, and still blocks (`BLOCKED`) if Claude is unavailable.
+- **`risk=critical` reviews** keep Claude Opus (`deep`) or Gemini Carbon (`frontier` under `gemini-only`).
+- **Control-plane isolation, plan approval, `SPEC_BLOCKED`, owned-path checks, 3D live capability gates, and `verifier`** remain strictly enforced.
+
