@@ -13,14 +13,33 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMAS = {
     "implementation": ROOT / "references/worker-implementation-result.schema.json",
+    "simplify": ROOT / "references/worker-implementation-result.schema.json",
+    "integrate": ROOT / "references/worker-implementation-result.schema.json",
+    "ship": ROOT / "references/worker-implementation-result.schema.json",
+    "verify": ROOT / "references/worker-implementation-result.schema.json",
     "review": ROOT / "references/worker-review-result.schema.json",
 }
+IMPL_REQUIRED = {"status", "summary", "integration_base_sha", "head_sha",
+                 "changed_files", "verification", "risks", "notes"}
+REVIEW_REQUIRED = {"status", "summary", "findings", "verification_gaps", "residual_risks"}
 REQUIRED = {
-    "implementation": {"status", "summary", "integration_base_sha", "head_sha",
-                       "changed_files", "verification", "risks", "notes"},
-    "review": {"status", "summary", "findings", "verification_gaps", "residual_risks"},
+    "implementation": IMPL_REQUIRED,
+    "simplify": IMPL_REQUIRED,
+    "integrate": IMPL_REQUIRED,
+    "ship": IMPL_REQUIRED,
+    "verify": IMPL_REQUIRED,
+    "review": REVIEW_REQUIRED,
 }
+READONLY_KINDS = {"review", "verify"}
+OWNED_REQUIRED_KINDS = {"implementation", "simplify"}
 EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+
+try:
+    from . import agy_models, capabilities, usage_ledger
+except ImportError:
+    import agy_models
+    import capabilities
+    import usage_ledger
 
 
 def fail(message):
@@ -103,6 +122,40 @@ def outside_ownership(paths, owned):
         p == root or p.startswith(root + "/") for root in roots)]
 
 
+def _record_usage(run_dir: Path, dispatch_id: str, kind: str, model: str, effort: str | None,
+                  task_kind: str | None, outcome: str, usage: dict) -> None:
+    path = run_dir / "usage.json"
+    data = usage_ledger.load(path)
+    if any(item.get("dispatch_id") == dispatch_id for item in data["items"]):
+        return
+    item = {
+        "dispatch_id": dispatch_id,
+        "kind": kind,
+        "provider": "gemini",
+        "model": model,
+        "effort": effort,
+        "task_kind": task_kind,
+        "outcome": outcome,
+        "recorded_at": int(time.time()),
+        "estimated": False,
+    }
+    if isinstance(usage, dict):
+        for src, dst in (
+            ("input_tokens", "input_tokens"),
+            ("prompt_tokens", "input_tokens"),
+            ("output_tokens", "output_tokens"),
+            ("completion_tokens", "output_tokens"),
+            ("cached_input_tokens", "cached_input_tokens"),
+            ("total_cost_usd", "reported_cost_usd"),
+            ("reported_cost_usd", "reported_cost_usd"),
+        ):
+            val = usage.get(src)
+            if dst not in item and isinstance(val, (int, float)) and val >= 0:
+                item[dst] = int(val) if dst.endswith("_tokens") else float(val)
+    data["items"].append(item)
+    usage_ledger.save(path, data)
+
+
 def self_test():
     c = command("agy", "test", "gemini-4-neon-medium", Path("/tmp/schema.json"), "auto")
     assert c[:3] == ["agy", "-p", "test"] and "--json-schema" in c and "--sandbox" in c
@@ -121,6 +174,7 @@ def self_test():
     else:
         raise AssertionError("Accepted failed execution")
     assert outside_ownership(["src/a.py", "docs/readme.md"], ["src"]) == ["docs/readme.md"]
+    assert "verify" in READONLY_KINDS and "simplify" in OWNED_REQUIRED_KINDS
     print("PASS: gemini-worker self-test")
 
 
@@ -132,10 +186,19 @@ def main():
     ap.add_argument("--meta", type=Path)
     ap.add_argument("--kind", choices=tuple(REQUIRED), default="implementation")
     ap.add_argument("--model")
+    ap.add_argument("--model-tier", choices=["economy", "standard", "deep", "frontier"],
+                    help="Resolve concrete Gemini model ID from .gearbox/config.md when --model is omitted.")
+    ap.add_argument("--cwd", type=Path, help="Repository root containing .gearbox/config.md.")
+    ap.add_argument("--config", type=Path)
     ap.add_argument("--effort", choices=["low","medium","high","xhigh","max"])
-    ap.add_argument("--agy-bin", default="agy")
+    ap.add_argument("--agy-bin", default=None)
     ap.add_argument("--owned-path", action="append", default=[])
     ap.add_argument("--required-capability", action="append", default=[])
+    ap.add_argument("--capability-proof", type=Path, help="Live capability proof JSON verified before launching MCP-dependent workers.")
+    ap.add_argument("--commit-message", help="Create a scoped local git commit in the isolated worktree after ownership verification.")
+    ap.add_argument("--run-dir", type=Path, help="Optional Gearbox run directory for recording usage.json.")
+    ap.add_argument("--dispatch-id", help="Optional dispatch identifier for usage.json.")
+    ap.add_argument("--task-kind", help="Optional task kind metadata for usage.json.")
     ap.add_argument("--no-sandbox", action="store_true", help="Disable agy --sandbox when Windows terminal sandbox blocks shell/Docker tests; isolated worktree and owned-path checks still apply.")
     ap.add_argument("--mode", choices=["auto", "accept-edits", "plan", "default"], default=None)
     ap.add_argument("--self-test", action="store_true")
@@ -143,48 +206,78 @@ def main():
     if args.self_test:
         self_test()
         return
-    if not all([args.worktree, args.prompt, args.result, args.model]):
-        ap.error("worktree, prompt, result and model are required")
+    if not all([args.worktree, args.prompt, args.result]):
+        ap.error("worktree, prompt and result are required")
     repo = args.worktree.resolve()
     if not repo.is_dir() or not args.prompt.is_file():
         fail("Missing worktree/prompt")
-    if not shutil.which(args.agy_bin):
+
+    cfg = agy_models.resolve_config(args.cwd or repo, args.config)
+    model = args.model or (cfg["gemini_models"][args.model_tier] if args.model_tier else None)
+    if not model:
+        ap.error("either --model or --model-tier is required")
+    agy_bin = args.agy_bin or cfg["gemini_bin"] or "agy"
+    if not shutil.which(agy_bin):
         fail("Antigravity CLI missing or not authenticated")
-    if args.kind == "implementation" and not args.owned_path:
+    if args.kind in OWNED_REQUIRED_KINDS and not args.owned_path:
         fail("Explicit owned paths required")
     if args.required_capability:
-        fail("MCP capability preflight not yet implemented for Antigravity workers")
+        inv_entries = capabilities.run_gemini_mcp_inventory(repo)
+        live = capabilities.verify_live_proof(args.capability_proof, args.required_capability, inv_entries)
+        if not live["ok"]:
+            fail(live["reason"] or "CAPABILITY_BLOCKED: required capabilities not live-verified")
+
     base = git(repo, "rev-parse", "HEAD")
     if git(repo, "status", "--porcelain"):
         fail("Worker worktree must be clean before execution")
     schema = SCHEMAS[args.kind]
     prompt = args.prompt.read_text(encoding="utf-8")
-    mode = args.mode or ("plan" if args.kind == "review" else "auto")
-    sandbox = (not args.no_sandbox) and (args.kind != "review")
-    resolved_model, _ = resolve_model_effort(args.model, args.effort)
-    cmd = command(args.agy_bin, prompt, args.model, schema, mode, args.effort, sandbox=sandbox)
+    is_readonly = args.kind in READONLY_KINDS
+    mode = args.mode or ("plan" if is_readonly else "auto")
+    sandbox = (not args.no_sandbox) and (not is_readonly)
+    resolved_model, _ = resolve_model_effort(model, args.effort)
+    cmd = command(agy_bin, prompt, model, schema, mode, args.effort, sandbox=sandbox)
     started = time.time()
     proc = subprocess.run(cmd, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode:
         fail("Antigravity exited " + str(proc.returncode) + ": " + proc.stderr[-800:])
     envelope, payload = parse_response(proc.stdout, args.kind)
     paths = changed_paths(repo, base)
-    if args.kind == "review" and paths:
-        fail("Review attempted to mutate the worktree")
-    violating = outside_ownership(paths, args.owned_path) if args.kind == "implementation" else []
+    if is_readonly and paths:
+        fail(f"{args.kind} attempted to mutate the worktree")
+    violating = outside_ownership(paths, args.owned_path) if args.owned_path else []
     if violating:
         fail("Ownership violations: " + ", ".join(violating))
+
+    if args.commit_message and not is_readonly and payload.get("status") != "failed":
+        porcelain = git(repo, "status", "--porcelain", "--untracked-files=all", strip=False)
+        dirty = parse_porcelain(porcelain)
+        if dirty:
+            git(repo, "add", "--", *dirty)
+            git(repo, "commit", "-m", args.commit_message)
+        payload["integration_base_sha"] = base
+        payload["head_sha"] = git(repo, "rev-parse", "HEAD")
+        payload["changed_files"] = paths
+
     args.result.parent.mkdir(parents=True, exist_ok=True)
     args.result.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     metadata = args.meta or args.result.with_suffix(".meta.json")
     metadata.parent.mkdir(parents=True, exist_ok=True)
     metadata.write_text(json.dumps({
-        "provider":"gemini", "model":args.model, "resolved_model":resolved_model, "effort":args.effort, "mode":mode, "sandbox":sandbox, "base_sha":base,
-        "prompt_sha256":hashlib.sha256(prompt.encode()).hexdigest(),
-        "result_sha256":hashlib.sha256(args.result.read_bytes()).hexdigest(),
-        "usage":envelope.get("usage", {}), "duration_seconds":round(time.time()-started, 3),
-        "changed_paths":paths, "review_isolation":"plan-mode-plus-clean-tree-gate" if args.kind == "review" else "not-applicable",
+        "provider": "gemini", "kind": args.kind, "model": model, "resolved_model": resolved_model,
+        "effort": args.effort, "mode": mode, "sandbox": sandbox, "base_sha": base,
+        "head_sha": git(repo, "rev-parse", "HEAD"),
+        "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+        "result_sha256": hashlib.sha256(args.result.read_bytes()).hexdigest(),
+        "usage": envelope.get("usage", {}), "duration_seconds": round(time.time() - started, 3),
+        "changed_paths": paths, "ownership_violations": violating,
+        "required_capabilities": args.required_capability,
+        "review_isolation": "plan-mode-plus-clean-tree-gate" if is_readonly else "not-applicable",
     }, indent=2) + "\n", encoding="utf-8")
+    if args.run_dir:
+        did = args.dispatch_id or f"gemini-{args.kind}-{int(started)}"
+        outcome = "success" if payload.get("status") in {"success", "approved"} else "failure"
+        _record_usage(args.run_dir, did, args.kind, resolved_model, args.effort, args.task_kind, outcome, envelope.get("usage", {}))
     print(json.dumps(payload, indent=2))
 
 

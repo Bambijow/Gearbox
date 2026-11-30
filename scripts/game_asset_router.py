@@ -61,7 +61,7 @@ def route(task_kind:str,claude_capabilities:list[str],gemini_capabilities:list[s
         if "aseprite" in gemini:
             required=[gemini["aseprite"]]; mode="aseprite-mcp"
         else:
-            mode="direct-sol-generation"
+            mode="direct-neon-generation"
     elif task_kind=="model-3d":
         preferred=list(THREE_D_CAPABILITIES)
         gemini_tool=_pick(gemini,THREE_D_CAPABILITIES)
@@ -80,15 +80,15 @@ def route(task_kind:str,claude_capabilities:list[str],gemini_capabilities:list[s
         if three_d:
             preferred=list(THREE_D_CAPABILITIES)
             gemini_tool=_pick(gemini,THREE_D_CAPABILITIES)
-            delegation_policy="3D motion production uses Gemini GPT-6.2 Carbon/high and an independent Carbon review; Opus directs."
+            delegation_policy="3D motion production uses Gemini 4 Carbon/high and an independent Carbon review; Opus directs."
             delegation_required=True
             delegation_available=gemini_tool is not None
             if gemini_tool:
-                delegate_required=[gemini_tool]; mode="opus-directed-astra-3d-motion"
+                delegate_required=[gemini_tool]; mode="opus-directed-carbon-3d-motion"
             else:
                 blocked=True; blocker="3D motion requires Blender or Godot available to Gemini Carbon"; mode="capability-blocked"
         else:
-            delegation_policy="Opus 5.5 directs non-3D motion; Gemini GPT-6.2 Neon may execute bounded animation/tool operations."
+            delegation_policy="Opus 5.5 directs non-3D motion; Gemini 4 Neon may execute bounded animation/tool operations."
             if claude_tool:
                 required=[claude_tool]; mode="opus-motion-direct-with-gemini-delegation" if gemini_tool else "opus-motion-direct"
                 if gemini_tool: delegate_required=[gemini_tool]
@@ -111,15 +111,15 @@ def route(task_kind:str,claude_capabilities:list[str],gemini_capabilities:list[s
         else:
             blocked=True; blocker="Video requires FAL_KEY and fal-client on an available execution worker"; mode="capability-blocked"
     elif task_kind=="asset-image":
-        mode="direct-sol-generation"
+        mode="direct-neon-generation"
 
     rationale={
         "video-create":"Opus video producer chooses the cheapest capable fal image-to-video model after image dependency and spend approval",
-        "asset-image":"game image generation is pinned to Gemini GPT-6.2 Neon",
-        "pixel-art":"pixel art is pinned to Gemini GPT-6.2 Neon; Aseprite MCP is preferred when available",
+        "asset-image":"game image generation is pinned to Gemini 4 Neon",
+        "pixel-art":"pixel art is pinned to Gemini 4 Neon; Aseprite MCP is preferred when available",
         "model-3d":"Gemini Carbon/high owns substantive 3D production; fresh independent Gemini Carbon review is mandatory",
         "motion-design":"Opus 5.5 directs motion; Gemini Carbon/high executes 3D motion, while non-3D motion may use Neon",
-        "review-3d":"3D asset review is pinned to Gemini GPT-6.2 Carbon with a live 3D inspection capability",
+        "review-3d":"3D asset review is pinned to Gemini 4 Carbon with a live 3D inspection capability",
     }[task_kind]
 
     return Route(

@@ -4,6 +4,12 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import asdict, dataclass
+from pathlib import Path
+
+try:
+    from . import agy_models
+except ImportError:
+    import agy_models
 
 CHEAP_KINDS = {
     "docs", "changelog", "formatting", "metadata", "fixtures",
@@ -101,14 +107,28 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--breadth", default="moderate", choices=BREADTH)
     p.add_argument("--verification", default="strong", choices=VERIFICATION)
     p.add_argument("--failed-attempts", type=int, default=0)
-    p.add_argument("--hydrogen-model", default="gemini-4-hydrogen-low")
-    p.add_argument("--neon-model", default="gemini-4-neon-medium")
-    p.add_argument("--carbon-model", default="gemini-4-carbon-high")
+    p.add_argument("--cwd", type=Path)
+    p.add_argument("--config", type=Path)
+    p.add_argument("--hydrogen-model", default=None)
+    p.add_argument("--neon-model", default=None)
+    p.add_argument("--carbon-model", default=None)
     p.add_argument("--force-frontier", action="store_true")
     p.add_argument("--frontier-high", action="store_true", help="Allow Carbon/high on an already frontier-worthy task.")
     p.add_argument("--json", action="store_true")
     p.add_argument("--self-test", action="store_true")
     return p
+
+
+def _apply_defaults(a: argparse.Namespace) -> argparse.Namespace:
+    cfg = agy_models.resolve_config(a.cwd, a.config) if (a.cwd or a.config) else None
+    g = cfg["gemini_models"] if cfg else agy_models.DEFAULT_GEMINI_MODELS
+    if not a.hydrogen_model:
+        a.hydrogen_model = g["economy"]
+    if not a.neon_model:
+        a.neon_model = g["standard"]
+    if not a.carbon_model:
+        a.carbon_model = g["frontier"]
+    return a
 
 
 def self_test() -> None:
@@ -120,7 +140,7 @@ def self_test() -> None:
         (["--task-kind", "debug", "--risk", "high", "--ambiguity", "high", "--breadth", "broad", "--verification", "weak", "--failed-attempts", "2"], "gemini-4-carbon-high", "medium"),
     ]
     for argv, model, effort in cases:
-        a = p.parse_args(argv)
+        a = _apply_defaults(p.parse_args(argv))
         r = route(a)
         assert r.model == model, (argv, asdict(r))
         if effort != "low_or_medium":
@@ -132,7 +152,7 @@ def self_test() -> None:
 
 def main() -> int:
     p = parser()
-    a = p.parse_args()
+    a = _apply_defaults(p.parse_args())
     if a.self_test:
         self_test()
         return 0

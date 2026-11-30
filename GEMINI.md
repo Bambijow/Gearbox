@@ -1,12 +1,12 @@
 # Gearbox on Antigravity
 
-Gemini is the primary orchestrator; Claude Code is the independent architecture challenger, creative director and reviewer. Main control-plane must not write product files. Use `scripts/gemini_claude_router.py` to select Gemini/Claude, then isolated worktrees and approved worker packets. No previous provider runtime calls in Antigravity mode.
+Gemini is the primary orchestrator; Claude Code is the independent architecture challenger, creative director and reviewer. Main control-plane must not write product files (only `.gearbox/runs/`, configured `specs_dir`, and `plans_dir`). Read `references/antigravity-runtime.md`, resolve configured models via `scripts/agy_models.py`, route tasks with `scripts/gemini_claude_router.py --cwd . --policy from-config`, then dispatch isolated worktrees and approved worker packets via `scripts/gemini_worker.py` (and `scripts/autopilot.py --runner agy` for backlog draining). No previous provider runtime calls in Antigravity mode.
 
-Before invoking a legacy skill, read its `SKILL.md` and the relevant Gearbox references. Legacy previous provider or Claude-only orchestration instructions are not executable here until adapted; report `MIGRATION_BLOCKED` rather than silently bypassing capabilities or review policy.
+Before invoking a skill, read its `SKILL.md` and `references/antigravity-runtime.md`. Map Gearbox worker/verifier/integrator/simplifier/shipper roles to `scripts/gemini_worker.py` and review/director roles to `scripts/claude_review_worker.py`; report `CAPABILITY_BLOCKED` or `MIGRATION_BLOCKED` rather than silently bypassing capabilities or review policy.
 
-For 3D require actual Blender/Godot access on the Gemini worker and an independent review. Confirm model IDs with `agy models`; defaults in the new router are candidates, not proof of availability. Never use `--dangerously-skip-permissions`. Check `/hooks` for the native guard before running an orchestrated skill. If missing, block.
+For 3D require live-verified Blender/Godot access on the Gemini worker (`--capability-proof`) and an independent review. Confirm model IDs with `agy models` / `scripts/agy_models.py discover`; defaults in the router are candidates, not proof of availability. Never use `--dangerously-skip-permissions`. Check `/hooks` for `gearbox-control-plane` before running an orchestrated skill. If missing, block.
 
-For independent Claude review, dispatch `python3 scripts/claude_review_worker.py` from a fresh, clean review worktree with a focused prompt. This is read-only (`--permission-mode plan` and read-only tool allowlist), and checks repository integrity after execution. Do not reuse the Gemini producer's conversation.
+For independent Claude review or creative direction, dispatch `python3 scripts/claude_review_worker.py` (`--role review` or `--role director`) from a fresh, clean worktree with a focused prompt. This is strictly read-only (`--permission-mode plan` and read-only tool allowlist), and checks repository integrity after execution. Do not reuse the Gemini producer's conversation.
 
 ## Architecture decision routing
 

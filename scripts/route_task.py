@@ -6,9 +6,13 @@ import json
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 
-import game_asset_router
-import product_quality_router
-import web_design_router
+try:
+    from . import agy_models, game_asset_router, product_quality_router, web_design_router
+except ImportError:
+    import agy_models
+    import game_asset_router
+    import product_quality_router
+    import web_design_router
 
 ROOT=Path(__file__).resolve().parents[1]
 REGISTRY_PATH=ROOT/"orchestration-registry.json"
@@ -18,6 +22,33 @@ def load_registry()->dict:
     if data.get("schema_version")!=1:
         raise SystemExit("unsupported orchestration registry schema")
     return data
+
+
+def _apply_config_models(payload: dict, cfg: dict) -> dict:
+    g = cfg["gemini_models"]
+    c = cfg["claude_models"]
+    g_map = {
+        "gemini-4-hydrogen-low": g["economy"],
+        "gemini-4-neon-medium": g["standard"],
+        "gemini-4-neon-high": g["deep"],
+        "gemini-4-carbon-high": g["frontier"],
+    }
+    c_map = {
+        "haiku": c["fast"],
+        "sonnet": c["standard"],
+        "claude-sonnet-5-5": c["standard"],
+        "opus": c["deep"],
+        "claude-opus-5-5": c["deep"],
+    }
+    out = dict(payload)
+    for k, v in list(out.items()):
+        if isinstance(v, str):
+            if v in g_map:
+                out[k] = g_map[v]
+            elif v in c_map:
+                out[k] = c_map[v]
+    return out
+
 
 def route_task(
     task_kind:str,
@@ -29,7 +60,15 @@ def route_task(
     image_generation_available:bool=False,
     image_model:str="configured-gemini-image-model",
     image_edit_model:str="configured-gemini-image-edit-model",
+    policy:str="hybrid",
+    cwd:Path|None=None,
+    config_path:Path|None=None,
 ):
+    cfg = agy_models.resolve_config(cwd, config_path) if (cwd or config_path) else None
+    effective_policy = (cfg["model_policy"] if cfg else "gemini-heavy") if policy == "from-config" else policy
+    if effective_policy not in {"hybrid", "gemini-heavy", "gemini-only"}:
+        effective_policy = "hybrid"
+
     registry=load_registry()
     entry=registry.get("task_routes",{}).get(task_kind)
     if not entry:
@@ -47,16 +86,20 @@ def route_task(
             image_generation_model=image_model,
             image_edit_model=image_edit_model,
             creative=bool(entry.get("creative",False)),
+            policy=effective_policy,
         )
     elif router=="product_quality":
-        result=product_quality_router.route(task_kind)
+        result=product_quality_router.route(task_kind, policy=effective_policy)
     else:
         raise SystemExit(f"unknown router backend: {router}")
     payload=asdict(result) if is_dataclass(result) else dict(result)
+    if cfg:
+        payload=_apply_config_models(payload, cfg)
     return {
         "schema_version":1,
         "task_kind":task_kind,
         "router_backend":router,
+        "policy":effective_policy,
         "route":payload,
     }
 
@@ -70,6 +113,8 @@ def self_test()->None:
     assert route_task("video-create",[],[])["route"]["blocked"]
     r=route_task("a11y-audit",[],[])
     assert r["router_backend"]=="product_quality" and r["route"]["owner_model"]=="sonnet"
+    r_gh=route_task("a11y-audit",[],[],policy="gemini-heavy")
+    assert r_gh["route"]["owner_engine"]=="gemini"
     print("PASS: unified route-task self-test")
 
 def main()->int:
@@ -77,12 +122,15 @@ def main()->int:
     ap.add_argument("--self-test",action="store_true")
     ap.add_argument("--task-kind")
     ap.add_argument("--scope",choices=("refine","surface","redesign"),default="surface")
+    ap.add_argument("--policy",choices=("hybrid","gemini-heavy","gemini-only","from-config"),default="hybrid")
     ap.add_argument("--claude-capability",action="append",default=[])
     ap.add_argument("--gemini-capability",action="append",default=[])
     ap.add_argument("--comp",choices=("auto","require","skip"),default="auto")
     ap.add_argument("--image-generation-available",action="store_true")
     ap.add_argument("--image-model",default="configured-gemini-image-model")
     ap.add_argument("--image-edit-model",default="configured-gemini-image-edit-model")
+    ap.add_argument("--cwd",type=Path)
+    ap.add_argument("--config",type=Path)
     args=ap.parse_args()
     if args.self_test:
         self_test(); return 0
@@ -95,6 +143,9 @@ def main()->int:
         image_generation_available=args.image_generation_available,
         image_model=args.image_model,
         image_edit_model=args.image_edit_model,
+        policy=args.policy,
+        cwd=args.cwd,
+        config_path=args.config,
     )
     print(json.dumps(payload,indent=2,ensure_ascii=False))
     blocked=bool(payload["route"].get("blocked",False))

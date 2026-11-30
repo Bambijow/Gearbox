@@ -12,6 +12,6 @@ Read `references/level-design.md`, player verbs/metrics, camera rules, gameplay 
 
 Own critical/optional paths, scale, landmarks, sightlines, encounter beats, checkpoint/recovery, spawn/resource/reward rhythm and playtest hypotheses.
 
-When implementation is authorized, delegate bounded Godot/Blender blockout to Gemini GPT-6.1 Neon/high with exact metrics, owned scene paths and verification goals. Cheap geometry proves space before art.
+When implementation is authorized, delegate bounded Godot/Blender blockout to Gemini 4 Neon/high with exact metrics, owned scene paths and verification goals. Cheap geometry proves space before art.
 
 Inspect real traversal evidence. Return `PLAYTEST_GATE: PASS|REPAIR|BLOCKED`, including orientation mistakes, exploits, pacing, camera, checkpoint, accessibility/difficulty and performance observations.

@@ -1,11 +1,25 @@
-# Gearbox Antigravity migration (preview)
+# Gearbox for Antigravity
 
-The verified distribution path is built with `python3 scripts/build_antigravity.py --output dist/gearbox-antigravity`. Then run `agy plugin validate dist/gearbox-antigravity` and `agy plugin install dist/gearbox-antigravity`. The Antigravity desktop App also installs local plugin folders through Customizations > Installed or from the workspace `.agents/plugins/` directory. Do not install this raw multi-provider source tree until `agy plugin validate .` confirms its legacy Claude agent metadata is accepted; the packaged distribution excludes those agents.
+Build the clean Antigravity distribution with:
 
-The native manifest in `.antigravity-plugin/plugin.json` is shared with the generated bundle. Claude Code's `.claude-plugin` stays separate. For active Gearbox workflows, verify `/hooks` includes `gearbox-control-plane` before dispatching work.
+```bash
+python3 scripts/build_antigravity.py --output dist/gearbox-antigravity
+python3 scripts/antigravity_validate.py --bundle dist/gearbox-antigravity
+agy plugin validate dist/gearbox-antigravity
+agy plugin install dist/gearbox-antigravity
+```
 
-Status: native manifest, safe packaging, Gemini/Claude router, Gemini headless worker and Antigravity hook adapter, all with offline self-tests. Full `/issue` / `/loop` / `/flow` control-plane integration, Claude cross-provider dispatch, and live MCP/capability preflight are not yet migrated. Those tasks return `MIGRATION_BLOCKED` on Antigravity rather than silently invoking previous provider.
+The Antigravity Desktop App can also install `dist/gearbox-antigravity` via **Customizations > Installed** or `.agents/plugins/`. Never install the raw multi-provider repository root directly, because it includes Claude-only `agents/*.md` files.
 
-Run `agy models` to verify installed model slugs; no automatic fallback. Review 3D needs Blender/Godot live access on Gemini. Local authenticated Antigravity testing and denied-write hook tests are required before production use.
+## Model discovery & Neon orchestrator
 
-Architecture policy: Neon handles ordinary design; Carbon is the preferred first author for critical/high-complexity decisions, with independent Claude Opus challenge. Configure actual Gemini model IDs from your installed CLI before running, and do not accept an unreviewed critical decision.
+`gearbox-orchestrator.md` defaults to `model: inherit` so it follows your selected Gemini Neon model in Antigravity Desktop (pass `--orchestrator-model <slug>` to pin explicitly). Run `python3 scripts/agy_models.py discover` during `/gearbox:setup` to resolve the exact installed slugs for Hydrogen (`economy`), Neon (`standard` / `deep`), and Carbon (`frontier`) and persist them in `.gearbox/config.md`.
+
+## Runtime & Guardrails
+
+- **Control-plane hook**: verify `/hooks` shows `gearbox-control-plane` enabled before running orchestrated skills. `antigravity_guard.py` allows orchestration writes inside `.gearbox/runs/`, `specs_dir`, and `plans_dir`, read-only `git`/`gh`/`agy models`, and approved Gearbox scripts, while blocking direct product edits by the orchestrator.
+- **Role execution**: see `references/antigravity-runtime.md` for the exact mapping of implementation, verification, simplification, integration, shipping (`scripts/gemini_worker.py`), cross-provider review & creative direction (`scripts/claude_review_worker.py`), and `scripts/autopilot.py --runner agy`.
+- **Policy**: `gemini-heavy` is the default on Antigravity (ideal for Google AI Ultra + Claude Max): Gemini handles orchestration, implementation, verification, simplification, integration, shipping, routine reviews, ordinary architecture, `refine` UI, and technical quality audits; Claude is reserved for high-risk/security reviews, critical architecture adversarial challenge, and major creative direction. Set `model_policy: hybrid` for opposite-provider review on every task, or `gemini-only` when `claude` CLI is absent on ordinary tasks (critical architecture still blocks without Claude Opus).
+- **MCP capabilities**: configuration snapshots in `capabilities.py inventory` are `configured-only`; MCP-dependent workers require a live capability proof file (`--capability-proof`) or return `CAPABILITY_BLOCKED`.
+- **3D assets**: require live Blender/Godot access on Gemini Carbon and independent Carbon `review-3d`.
+

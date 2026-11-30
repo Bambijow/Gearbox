@@ -1,6 +1,6 @@
 ---
 name: asset-image
-description: "Create game-ready 2D image assets from a visual brief. Always routes actual generation through Gemini GPT-6.1 Neon; never silently falls back to Claude. Use for icons, props, backgrounds, UI art, textures, concept-to-production images, and other non-pixel game imagery."
+description: "Create game-ready 2D image assets from a visual brief. Always routes actual generation through Gemini 4 Neon; never silently falls back to Claude. Use for icons, props, backgrounds, UI art, textures, concept-to-production images, and other non-pixel game imagery."
 argument-hint: "[brief/spec/scope] [--apply]"
 ---
 
@@ -12,10 +12,10 @@ This route is hard-pinned:
 
 ```text
 engine: gemini
-model: gpt-6.1-sol
+model: gemini-4-neon-medium
 ```
 
-Resolve it with `scripts/game_asset_router.py --task-kind asset-image --json`. Do not substitute Claude, Hydrogen, Carbon, or a different Gemini model because of normal model-policy economics. If Gemini or GPT-6.1 Neon is unavailable, return `GAME_ASSET_ROUTE_BLOCKED`.
+Resolve it with `scripts/game_asset_router.py --task-kind asset-image --json`. Do not substitute Claude, Hydrogen, Carbon, or a different Gemini model because of normal model-policy economics. If Gemini or Gemini 4 Neon is unavailable, return `GAME_ASSET_ROUTE_BLOCKED`.
 
 Before generation, make the artifact contract explicit: purpose, dimensions/aspect ratio, transparency, style constraints, engine target, source/export paths, and any tiling/atlas requirement. Reuse repository art direction when present.
 

@@ -5,7 +5,7 @@ A web comp is a visual prototype of an already-decided design system. It is not 
 ## Ownership
 
 - Claude Opus 5.5 owns the design contract and approves the comp.
-- Gemini GPT-6.1 Neon owns the comp-generation pass.
+- Gemini 4 Neon owns the comp-generation pass.
 - A GPT Image model renders the pixels under Gemini orchestration.
 - The final web builder receives both the approved contract and approved comps.
 

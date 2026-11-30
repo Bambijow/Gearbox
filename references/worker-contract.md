@@ -72,7 +72,7 @@ Prefer one local task commit after focused verification, scoped strictly to owne
 
 ## Stateless Gemini invocation
 
-Preferred execution uses `gemini exec --ephemeral` with the worktree as cwd, a JSON output schema, and a last-message output file. `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gemini_worker.py"` wraps that shape when Gearbox is installed as a plugin. Pass the task's `owns`/`touches` paths as `--owned-path`; the wrapper records changes outside them as `ownership_violations` in the meta. The Gemini sandbox cannot write a linked worktree's git metadata, so the wrapper tells the worker not to commit and commits the worktree itself after a non-failed run (`--commit-message`), updating `head_sha` in the result. It also consumes the run's gemini/review budget, and appends provider-reported usage to `usage.json`.
+Preferred execution uses `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/gemini_worker.py"` (which wraps `agy -p` with the worktree as cwd and a JSON output schema). Pass the task's `owns`/`touches` paths as `--owned-path`; the wrapper rejects or records changes outside them as `ownership_violations` in the meta. When the sandbox prevents committing to a linked worktree's git metadata, pass `--commit-message` so the wrapper creates the local task commit after a non-failed run and updates `head_sha` in the result. With `--run-dir`, it also records provider-reported usage in `usage.json`.
 
 Do not use Gemini's own nested multi-agent orchestration for these workers. Gearbox owns the DAG and wants one disposable context per worker.
 

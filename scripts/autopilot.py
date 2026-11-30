@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Drain a repository's labelled GitHub issue backlog without a human in the loop.
 
-Each issue runs in its own `claude -p "/gearbox:issue N --auto --ship --follow-pr"` process, so every
-issue starts from a fresh context. The only way a PR reaches the base branch is `merge_gate`: every
-check green on the exact head commit and no guarded path touched. Anything else is labelled
-`needs-human`, explained in a comment, and skipped.
+Each issue runs in its own fresh `agy -p` or `claude -p` process for
+`/gearbox:issue N --auto --ship --follow-pr`, so every issue starts from a fresh context.
+The only way a PR reaches the base branch is `merge_gate`: every check green on the exact
+head commit and no guarded path touched. Anything else is labelled `needs-human`, explained
+in a comment, and skipped.
 """
 from __future__ import annotations
 
@@ -19,6 +20,11 @@ import time
 from pathlib import Path
 from typing import Callable
 
+try:
+    from . import agy_models
+except ImportError:
+    import agy_models
+
 NEEDS_HUMAN = "needs-human"
 PAUSE = "autopilot-pause"
 HUMAN_BLOCKER_CODES = {"SPEC_BLOCKED", "PLAN_APPROVAL_REQUIRED", "HUMAN_INPUT_REQUIRED", "UI_APPROVAL_REQUIRED"}
@@ -27,11 +33,17 @@ DEFAULTS = {
     "autopilot_label": "autopilot",
     "autopilot_max_merges": "10",
     "autopilot_max_hours": "8",
-    "autopilot_guarded_paths": ".github/,.claude/,.gearbox/config.md",
+    "autopilot_guarded_paths": ".github/,.claude/,.agents/,.gearbox/config.md",
     "autopilot_deploy": "",
     "autopilot_permission_mode": "auto",
     "autopilot_check_timeout_min": "30",
     "autopilot_escalate_questions": "true",
+    "autopilot_runner": "auto",
+    "autopilot_model": "",
+    "autopilot_agy_mode": "auto",
+    "autopilot_agy_no_sandbox": "false",
+    "gemini_bin": "agy",
+    "orchestrator_model": "",
 }
 MAX_CONSECUTIVE_FAILURES = 3
 DEP_LINE = re.compile(r"(d[ée]pend|depends on|blocked by|requires)", re.I)
@@ -390,11 +402,44 @@ class Autopilot:
         self.run(["gh", kind, "comment", str(number), "--body",
                   f"Autopilot stopped here and needs a human.\n\nReason: {reason}"], self.repo, 60)
 
+    def resolve_runner(self) -> tuple[str, str]:
+        requested = (self.cfg.get("autopilot_runner") or "auto").strip().lower()
+        agy_bin = (self.cfg.get("gemini_bin") or "agy").strip() or "agy"
+        if requested == "agy":
+            return "agy", agy_bin
+        if requested == "claude":
+            return "claude", "claude"
+        if shutil.which(agy_bin) and (not shutil.which("claude") or bool((self.cfg.get("orchestrator_model") or "").strip())):
+            return "agy", agy_bin
+        return "claude", "claude"
+
+    def build_child_command(self, prompt: str) -> list[str]:
+        kind, binary = self.resolve_runner()
+        if kind == "agy":
+            resolved_cfg = agy_models.resolve_config(self.repo)
+            model = (
+                (self.cfg.get("autopilot_model") or "").strip()
+                or (self.cfg.get("orchestrator_model") or "").strip()
+                or resolved_cfg["orchestrator_model"]
+            )
+            mode = (self.cfg.get("autopilot_agy_mode") or "auto").strip() or "auto"
+            cmd = [binary, "-p", prompt, "--model", model]
+            if mode and mode != "default":
+                cmd += ["--mode", mode]
+            no_sandbox = (self.cfg.get("autopilot_agy_no_sandbox") or "false").strip().lower() in {"1", "true", "yes", "on"}
+            if mode in {"auto", "accept-edits", "default"} and not no_sandbox:
+                cmd.append("--sandbox")
+            return cmd
+        cmd = [binary, "-p", prompt, "--permission-mode", self.cfg["autopilot_permission_mode"]]
+        model = (self.cfg.get("autopilot_model") or "").strip()
+        if model:
+            cmd += ["--model", model]
+        return cmd
+
     def child(self, prompt: str, name: str, timeout: float) -> int:
-        """One fresh Claude Code process per unit of work; its transcript goes to the run log."""
+        """One fresh orchestrator process per unit of work; its transcript goes to the run log."""
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        code, out, err = self.run(["claude", "-p", prompt, "--permission-mode", self.cfg["autopilot_permission_mode"]],
-                                  self.repo, timeout)
+        code, out, err = self.run(self.build_child_command(prompt), self.repo, timeout)
         (self.log_dir / f"{name}.log").write_text(out + ("\n--- stderr ---\n" + err if err else ""), encoding="utf-8")
         return code
 
@@ -552,6 +597,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--workspace", default="~/gearbox-autopilot", help="where owner/name targets are cloned")
     p.add_argument("--max-merges", type=int)
     p.add_argument("--max-hours", type=float)
+    p.add_argument("--runner", choices=["auto", "agy", "claude"], help="Override autopilot_runner from .gearbox/config.md")
+    p.add_argument("--model", help="Override autopilot_model (e.g. configured Neon slug for agy)")
     p.add_argument("--no-escalate", action="store_true", help="flag needs-human on GitHub instead of pausing for orchestrator answers")
     p.add_argument("--resume-issue", type=int, help="resume a paused issue run with human answers before draining the queue")
     p.add_argument("--answer", action="append", default=[], help="human answer in KEY=VALUE form (repeatable)")
@@ -559,13 +606,21 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--answers-file", type=Path, help="JSON file containing human answers for --resume-issue")
     p.add_argument("--approve-plan", action="store_true", help="approve a pending plan/checkpoint when resuming")
     a = p.parse_args(argv)
-    if not shutil.which("claude") or default_runner(["gh", "auth", "status"], Path.cwd(), 30)[0]:
-        print(json.dumps({"stop": "preflight failed: `claude` must be on PATH and `gh auth status` must succeed"}))
+    if default_runner(["gh", "auth", "status"], Path.cwd(), 30)[0]:
+        print(json.dumps({"stop": "preflight failed: `gh auth status` must succeed"}))
         return 1
     answers, response = parse_answer_args(a.answer, a.answers_file, a.response)
     repo = resolve_target(a.target, Path(a.workspace))
     cfg = load_config(repo)
+    if a.runner:
+        cfg["autopilot_runner"] = a.runner
+    if a.model:
+        cfg["autopilot_model"] = a.model
     pilot = Autopilot(repo, cfg)
+    runner_kind, runner_bin = pilot.resolve_runner()
+    if not shutil.which(runner_bin):
+        print(json.dumps({"stop": f"preflight failed: `{runner_bin}` ({runner_kind}) must be on PATH"}))
+        return 1
     if a.action == "queue":
         issues = pilot.gh_json("issue", "list", "--state", "all", "--limit", "1000", "--json", "number,title,state,labels,body")
         prs = pilot.gh_json("pr", "list", "--state", "open", "--json", "number,labels,closingIssuesReferences")

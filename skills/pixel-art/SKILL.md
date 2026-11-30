@@ -1,6 +1,6 @@
 ---
 name: pixel-art
-description: "Create or edit game-ready pixel art through Gemini GPT-6.1 Neon. Prefer the local Aseprite MCP when capability `aseprite` is available; otherwise use direct Neon generation. Use for sprites, tiles, icons, sprite sheets, frame animation, palettes, and pixel-art cleanup."
+description: "Create or edit game-ready pixel art through Gemini 4 Neon. Prefer the local Aseprite MCP when capability `aseprite` is available; otherwise use direct Neon generation. Use for sprites, tiles, icons, sprite sheets, frame animation, palettes, and pixel-art cleanup."
 argument-hint: "[brief/spec/scope] [--apply]"
 ---
 
@@ -8,9 +8,9 @@ argument-hint: "[brief/spec/scope] [--apply]"
 
 Read `references/game-asset-contract.md` and `references/pixel-art-workflow.md`. Read `references/art-direction.md` when an art-direction contract or style bible exists; inherit it explicitly and record intentional deviations.
 
-The model route is hard-pinned to Gemini GPT-6.1 Neon. Resolve it with `scripts/game_asset_router.py --task-kind pixel-art` plus the live capability set.
+The model route is hard-pinned to Gemini 4 Neon. Resolve it with `scripts/game_asset_router.py --task-kind pixel-art` plus the live capability set.
 
-If Aseprite is available, generation/editing MUST use it as the required MCP capability. If it is unavailable, fall back to direct GPT-6.1 Neon image generation, not to another provider/model. If neither path is executable, return `GAME_ASSET_ROUTE_BLOCKED`.
+If Aseprite is available, generation/editing MUST use it as the required MCP capability. If it is unavailable, fall back to direct Gemini 4 Neon image generation, not to another provider/model. If neither path is executable, return `GAME_ASSET_ROUTE_BLOCKED`.
 
 Before work, pin sprite/tile dimensions, palette constraints, transparency, frame count/timing, directions/states, pivot/origin convention, source/export paths, and target engine import expectations.
 

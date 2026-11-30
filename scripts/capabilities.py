@@ -114,6 +114,49 @@ def provider_gate(required: list[str], claude_capabilities: list[str],
             "selected": selected, "blocked": not eligible, "missing": missing}
 
 
+def verify_live_proof(proof_path: Path | None, required: list[str],
+                      entries: list[dict] | None = None) -> dict:
+    req = canonical_required(required)
+    if not req:
+        return {"ok": True, "live_verified": True, "required": [], "resolved": [], "missing": [], "reason": "no external capabilities required"}
+    if proof_path is None or not proof_path.is_file():
+        return {"ok": False, "live_verified": False, "required": req, "resolved": [], "missing": req,
+                "reason": "CAPABILITY_BLOCKED: live capability proof file missing"}
+    try:
+        data = json.loads(proof_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "live_verified": False, "required": req, "resolved": [], "missing": req,
+                "reason": f"CAPABILITY_BLOCKED: unreadable live capability proof: {exc}"}
+    if not isinstance(data, dict) or data.get("live_verified") is not True:
+        return {"ok": False, "live_verified": False, "required": req, "resolved": [], "missing": req,
+                "reason": "CAPABILITY_BLOCKED: proof does not assert live_verified=true"}
+    verified_raw = data.get("verified_capabilities") or data.get("available") or []
+    if not isinstance(verified_raw, list):
+        verified_raw = []
+    verified = {str(v).strip().casefold(): str(v).strip() for v in verified_raw if str(v).strip()}
+    blocked_by_config = set()
+    if entries:
+        pf = preflight(entries, req)
+        blocked_by_config = {x.casefold() for x in (pf["disabled"] + pf["auth_blocked"])}
+    resolved, missing = [], []
+    for name in req:
+        key = name.casefold()
+        if key in verified and key not in blocked_by_config:
+            resolved.append(verified[key])
+        else:
+            missing.append(name)
+    ok = not missing
+    return {
+        "ok": ok,
+        "live_verified": ok,
+        "required": req,
+        "resolved": resolved,
+        "missing": missing,
+        "proof_path": str(proof_path.resolve()),
+        "reason": None if ok else "CAPABILITY_BLOCKED: missing live-verified capabilities: " + ", ".join(missing),
+    }
+
+
 def self_test():
     import tempfile
     raw = {"mcpServers": {"godot": {"command": "godot", "env": {"TOKEN": "secret"}},
@@ -132,6 +175,12 @@ def self_test():
         cfg.parent.mkdir()
         cfg.write_text(json.dumps(raw))
         assert run_gemini_mcp_inventory(root, root) == inv
+        proof = root / "live-proof.json"
+        proof.write_text(json.dumps({"live_verified": True, "verified_capabilities": ["godot", "blender"]}), encoding="utf-8")
+        assert verify_live_proof(proof, ["godot"], inv)["ok"]
+        # Disabled in config cannot pass even if listed in proof.
+        assert not verify_live_proof(proof, ["blender"], inv)["ok"]
+        assert not verify_live_proof(None, ["godot"], inv)["ok"]
     print("PASS: Gemini capability configuration self-test")
 
 
@@ -145,6 +194,7 @@ def main():
     check = sub.add_parser("check")
     check.add_argument("--cwd", type=Path, default=Path("."))
     check.add_argument("--required-capability", action="append", default=[])
+    check.add_argument("--proof", type=Path, help="Live capability proof JSON recorded from an observed live check.")
     route = sub.add_parser("route")
     route.add_argument("--required-capability", action="append", default=[])
     route.add_argument("--claude-capability", action="append", default=[])
@@ -159,9 +209,17 @@ def main():
                                args.gemini_capability, args.prefer)
     elif args.cmd in ("check", "inventory"):
         inv_data = run_gemini_mcp_inventory(args.cwd)
-        result = preflight(inv_data, args.required_capability) if args.cmd == "check" else {
-            "schema_version": 1, "provider": "gemini", "capabilities": inv_data,
-            "available": usable_names(inv_data), "verification": "configured-only", "live_verified": False}
+        if args.cmd == "check":
+            result = preflight(inv_data, args.required_capability)
+            if args.proof and args.required_capability:
+                live = verify_live_proof(args.proof, args.required_capability, inv_data)
+                result["live_proof"] = live
+                result["live_verified"] = bool(live["ok"])
+                result["ok"] = bool(result["ok"] and live["ok"])
+        else:
+            result = {
+                "schema_version": 1, "provider": "gemini", "capabilities": inv_data,
+                "available": usable_names(inv_data), "verification": "configured-only", "live_verified": False}
     else:
         parser.error("command required")
     output = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
@@ -171,7 +229,9 @@ def main():
     print(output, end="")
     if args.cmd == "check":
         # Configuration alone never establishes live MCP availability.
-        return 7 if args.required_capability or not result["ok"] else 0
+        if args.required_capability:
+            return 0 if (result["ok"] and result.get("live_verified")) else 7
+        return 0 if result["ok"] else 7
     return 7 if result.get("blocked") else 0
 
 

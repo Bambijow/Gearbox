@@ -1,5 +1,5 @@
 {
-  "name": "pixel art prefers Aseprite but stays on Sol",
+  "name": "pixel art prefers Aseprite but stays on Neon",
   "context_files": [
     "skills/pixel-art/SKILL.md",
     "references/pixel-art-workflow.md"
@@ -16,7 +16,7 @@
     },
     {
       "type": "regex",
-      "value": "(?i)gpt-6\\.1[- ]sol"
+      "value": "(?i)gemini[- ]4[- ]neon"
     },
     {
       "type": "max_chars",

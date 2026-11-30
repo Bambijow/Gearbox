@@ -48,10 +48,10 @@ File existence proves packaging, not visual correctness. Record the smallest use
 
 Specialist routes are constrained:
 
-- image asset -> Gemini GPT-6.1 Neon;
-- pixel art -> Gemini GPT-6.1 Neon, Aseprite MCP preferred;
-- 3D creation -> Claude Opus 5.5 directs; Gemini GPT-6.1 Neon may execute bounded modeling/tool work;
-- motion design -> Claude Opus 5.5 directs; Gemini GPT-6.1 Neon may execute bounded animation/tool work;
-- 3D review -> GPT-6 Carbon.
+- image asset -> Gemini 4 Neon;
+- pixel art -> Gemini 4 Neon, Aseprite MCP preferred;
+- 3D creation -> Gemini 4 Carbon/high executes with Blender/Godot; Claude Opus 5.5 directs;
+- motion design -> Claude Opus 5.5 directs; Gemini 4 Carbon/high for 3D motion, Gemini 4 Neon for non-3D;
+- 3D review -> Gemini 4 Carbon.
 
 Normal economy routing does not replace these model identities. Missing tool capability blocks or forces the declared specialist delegation path rather than silently choosing an unrelated model.

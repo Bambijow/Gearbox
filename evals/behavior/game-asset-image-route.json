@@ -1,5 +1,5 @@
 {
-  "name": "image assets force Gemini Sol",
+  "name": "image assets force Gemini Neon",
   "context_files": [
     "skills/asset-image/SKILL.md",
     "references/game-asset-contract.md"
@@ -12,7 +12,7 @@
     },
     {
       "type": "regex",
-      "value": "(?i)gpt-6\\.1[- ]sol"
+      "value": "(?i)gemini[- ]4[- ]neon"
     },
     {
       "type": "not_regex",

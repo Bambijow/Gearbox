@@ -1,0 +1,59 @@
+# Gearbox Antigravity Runtime Mapping
+
+On Antigravity Desktop and `agy` CLI, **Gemini Neon** is the primary orchestrator (`gearbox-orchestrator`, `model: inherit` by default). The main orchestrator is strictly a control plane: it may write only inside `.gearbox/runs/`, configured `specs_dir`, and `plans_dir`. All product code, tests, migrations, simplifications, integrations, and PR actions are executed through isolated headless workers.
+
+## 1. Model Discovery & Configuration
+
+During `/gearbox:setup` (or whenever local models change), discover installed slugs:
+
+```bash
+python3 "${PLUGIN_ROOT}/scripts/agy_models.py" discover
+```
+
+Persist the exact returned IDs into `.gearbox/config.md`:
+
+- `orchestrator_model`: configured Gemini Neon slug
+- `gemini_models.economy`: Hydrogen slug
+- `gemini_models.standard`: Neon medium slug
+- `gemini_models.deep`: Neon high slug
+- `gemini_models.frontier`: Carbon slug
+- `autopilot_runner: agy`
+- `model_policy: gemini-heavy` *(recommended default on Antigravity for Google AI Ultra + Claude Max: keeps orchestration, implementation, verification, simplification, integration, shipping, routine reviews, ordinary architecture, refine UI, and technical quality audits 100% on Gemini; reserves Claude Max for high-risk/security reviews, critical architecture adversarial challenge, and major creative direction)*. Use `hybrid` for strict opposite-provider review on every task, or `gemini-only` when Claude CLI is unavailable on ordinary tasks (critical architecture still blocks without Claude Opus).
+
+## 2. Routing Commands
+
+Resolve task, specialist, and review routes from `.gearbox/config.md` (`--policy from-config` defaults to `gemini-heavy` on Antigravity):
+
+```bash
+python3 "${PLUGIN_ROOT}/scripts/gemini_claude_router.py" \
+  --cwd . --policy from-config --task-kind <kind> --risk <risk> --complexity <complexity>
+
+python3 "${PLUGIN_ROOT}/scripts/review_router.py" \
+  --cwd . --policy from-config --implementation-engine gemini --task-tier <tier> --risk <risk> --json
+
+python3 "${PLUGIN_ROOT}/scripts/review_plan.py" \
+  --cwd . --policy from-config --quality-plan <plan.json> --risk <risk>
+```
+
+## 3. Role-to-Worker Mapping
+
+Shared skills reference conceptual Gearbox roles. On Antigravity, execute every role through its native script:
+
+| Gearbox Role | Antigravity Command | Isolation / Gate |
+| --- | --- | --- |
+| `worker-low` / `worker-medium` / `worker-high` / `worker-xhigh` | `python3 "${PLUGIN_ROOT}/scripts/gemini_worker.py" --kind implementation --model-tier economy\|standard\|deep\|frontier --worktree <wt> --prompt <pkt> --result <out> --owned-path <path> --commit-message "<msg>" --run-dir <run>` | Isolated git worktree, strict owned-path check, optional local task commit |
+| Routine `task-reviewer` (`bounded` / `normal` low-medium under `gemini-heavy`), `review-3d`, technical quality audits (`a11y`, `perf`, `visual-regression`, `content`, `design-system`, `refine` UI) | `python3 "${PLUGIN_ROOT}/scripts/gemini_worker.py" --kind review --model-tier economy\|deep\|frontier --worktree <wt> --prompt <pkt> --result <out> --cwd . --run-dir <run>` | Fresh `--mode plan` Gemini session, clean-worktree gate, 0 Claude quota |
+| High-risk / critical `task-reviewer*`, `cross-reviewer`, critical architecture challenge, `redesign`/`creative-web` final review | `python3 "${PLUGIN_ROOT}/scripts/claude_review_worker.py" --role review --model-tier standard\|deep --worktree <wt> --prompt <pkt> --result <out> --cwd . --run-dir <run>` | Fresh `claude -p --permission-mode plan --tools Read,Glob,Grep`, clean-worktree gate before and after |
+| Major creative direction (`web-design` `surface`/`redesign`, `creative-web`, `art-direction`, `audio-design`, `level-design`, `motion-design`) | `python3 "${PLUGIN_ROOT}/scripts/claude_review_worker.py" --role director --model-tier deep --worktree <wt> --prompt <pkt> --result <out> --cwd . --run-dir <run>` | Single read-only structured contract (`worker-director-result.schema.json`); Gemini executes and reviews technical gates |
+| `verifier` | `python3 "${PLUGIN_ROOT}/scripts/gemini_worker.py" --kind verify --model-tier economy --worktree <wt> --prompt <pkt> --result <out> --cwd . --run-dir <run>` | Read-only verification gate |
+| `ponytail-simplifier` | `python3 "${PLUGIN_ROOT}/scripts/gemini_worker.py" --kind simplify --model-tier standard --worktree <wt> --prompt <pkt> --result <out> --owned-path <path> --commit-message "<msg>" --run-dir <run>` | Owned-path bounded simplification |
+| `integrator` | `python3 "${PLUGIN_ROOT}/scripts/gemini_worker.py" --kind integrate --model-tier economy --worktree <wt> --prompt <pkt> --result <out> --cwd . --run-dir <run>` | Mechanical branch/worktree integration |
+| `shipper` | `python3 "${PLUGIN_ROOT}/scripts/gemini_worker.py" --kind ship --model-tier economy --worktree <wt> --prompt <pkt> --result <out> --cwd . --run-dir <run>` | Commit/push/PR publication after PASS |
+| `researcher` / codebase inspection | `gearbox-inspector` subagent | Read-only (`commandExecutionPolicy: off`) |
+| `autopilot` | `python3 "${PLUGIN_ROOT}/scripts/autopilot.py" run <target> --runner agy` | Fresh `agy -p` process per issue with `merge_gate` |
+
+## 4. MCP Capability Preflight & Windows Notes
+
+- Configuration in `~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json` is `configured-only`, never live proof.
+- Before dispatching a worker with `--required-capability <name>`, record a live-observed capability proof JSON (`{"live_verified": true, "verified_capabilities": [...]}`) and pass `--capability-proof <path>` to `gemini_worker.py`. Without valid live proof, the worker exits with `CAPABILITY_BLOCKED`.
+- On Windows hosts where `agy --sandbox` blocks local shell/Docker tests, pass `--no-sandbox` and `--mode accept-edits` (isolated git worktree and owned-path checks remain enforced).

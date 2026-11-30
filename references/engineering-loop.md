@@ -23,7 +23,7 @@ The plugin `PreToolUse` guard enforces the main-thread boundary while orchestrat
 
 Read `references/capability-routing.md` and `references/orchestration-compilation.md`. Each DAG task carries `required_capabilities`. Specialist task kinds route through the unified `scripts/route_task.py` facade; it delegates dynamic behavior to the game/web/product-quality backends while `orchestration-registry.json` owns static model identities. `model-3d` and `motion-design` may record an explicit Opus→Gemini execution delegate when Gemini owns the required tool capability. Capability eligibility is resolved before model price/effort: do not dispatch a worker that cannot access a required external tool. For Gemini, use a sanitized MCP inventory for planning and a live preflight immediately before launch; under the default policy expose only required MCPs to that worker. Before dispatch, fingerprint the exact base SHA + task packet + route + capability set and register it in `children.json`; a matching live/reusable child is reconciled rather than launched twice.
 
-Pure 3D creation is not asset-ready until the forced GPT-6 Carbon `review-3d` gate passes. Motion that mutates a 3D model/rig/export contract uses the same Carbon gate after Opus acceptance. If a 3D task also changes runtime code, keep the normal code/task review in addition to this asset gate.
+Pure 3D creation is not asset-ready until the forced Gemini 4 Carbon `review-3d` gate passes. Motion that mutates a 3D model/rig/export contract uses the same Carbon gate after Opus acceptance. If a 3D task also changes runtime code, keep the normal code/task review in addition to this asset gate.
 
 ### Interaction design
 
@@ -40,7 +40,7 @@ The sequence is:
 1. fresh Opus 5.5 design director resolves visual authority, mode/scope and the design contract;
 2. optional Inspo evidence calibrates references without cloning them;
 3. for surface/redesign, Gemini Neon generates design-system-grounded desktop/mobile comps when the comp policy and image-generation path allow it; Opus approves at most one targeted revision;
-4. Gemini GPT-6.1 Neon implements the approved contract and approved comp when present;
+4. Gemini 4 Neon implements the approved contract and approved comp when present;
 5. capture desktop + mobile/narrow rendered evidence;
 6. fresh Claude design review runs the explicit `SLOP_GATE`, one bounded batched review, one repair batch, and at most one confirmation;
 7. meaningful user flows enter `dogfood` when browser/E2E tooling is available.
@@ -49,7 +49,7 @@ Material motion delegates to the existing motion-design lane. Missing rendered e
 
 ### Creative-web lane
 
-Use `/gearbox:creative-web` when interaction, motion, spatial behavior, kinetic type, canvas/WebGL or narrative browser behavior is part of the experience itself. Opus 5.5 owns the interaction thesis and creative-tech decision; Gemini GPT-6.1 Neon/high implements; a fresh Opus reviewer applies SLOP, INTERACTION and CREATIVE gates.
+Use `/gearbox:creative-web` when interaction, motion, spatial behavior, kinetic type, canvas/WebGL or narrative browser behavior is part of the experience itself. Opus 5.5 owns the interaction thesis and creative-tech decision; Gemini 4 Neon/high implements; a fresh Opus reviewer applies SLOP, INTERACTION and CREATIVE gates.
 
 Choose the least complex rendering stack that can express the thesis. WebGL, smooth-scroll libraries, shader effects and custom cursors are never quality badges. Real runtime, mobile/touch, reduced-motion, failure fallback and measured performance evidence are required.
 

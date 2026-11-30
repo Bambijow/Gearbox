@@ -64,16 +64,34 @@ def route(
     image_generation_model:str="configured-gemini-image-model",
     image_edit_model:str="configured-gemini-image-edit-model",
     creative:bool=False,
+    policy:str="hybrid",
 )->Route:
     if scope not in AUTO_COMP:
         raise SystemExit(f"unknown web-design scope: {scope}")
     defaults=_defaults()
-    director=defaults["director"]; comp=defaults["comp_generator"]; builder=defaults["builder"]
+    director=dict(defaults["director"]); comp=defaults["comp_generator"]; builder=defaults["builder"]
     review_key="creative" if creative else scope
-    reviewer=defaults["reviewer"][review_key]
+    reviewer=dict(defaults["reviewer"][review_key])
     claude=_keys(claude_capabilities); gemini=_keys(gemini_capabilities)
     browser_names={"browser","playwright","chrome","chromium"}
     visual_evidence=bool((claude|gemini)&browser_names)
+
+    # Quota-aware Gemini-first overrides (Google AI Ultra + Claude Max):
+    # - gemini-only: keep direction and review on Gemini Neon/Carbon.
+    # - gemini-heavy: keep refine 100% on Gemini; on surface keep Opus direction
+    #   but move rendered review to fresh Gemini Carbon; on redesign use Sonnet review;
+    #   on creative-web keep Opus direction and Opus final review.
+    if policy=="gemini-only":
+        director={"engine":"gemini","model":"gemini-4-carbon-high" if (creative or scope=="redesign") else "gemini-4-neon-high","effort":"high"}
+        reviewer={"engine":"gemini","model":"gemini-4-carbon-high" if (creative or scope=="redesign") else "gemini-4-neon-high","effort":"high","agent":reviewer["agent"]}
+    elif policy=="gemini-heavy":
+        if not creative and scope=="refine":
+            director={"engine":"gemini","model":"gemini-4-neon-high","effort":"high"}
+            reviewer={"engine":"gemini","model":"gemini-4-neon-high","effort":"high","agent":reviewer["agent"]}
+        elif not creative and scope=="surface":
+            reviewer={"engine":"gemini","model":"gemini-4-carbon-high","effort":"high","agent":reviewer["agent"]}
+        elif not creative and scope=="redesign":
+            reviewer={"engine":"claude","model":"sonnet","effort":"high","agent":reviewer["agent"]}
 
     comp_required=comp_policy=="require"
     auto_comp=True if creative else AUTO_COMP[scope]
@@ -103,13 +121,23 @@ def route(
         interaction_gate_required=True,creative_gate_required=creative,
         preferred_director_capabilities=["inspo"],preferred_builder_capabilities=["browser"],preferred_reviewer_capabilities=["browser"],
         inspo_available="inspo" in claude,visual_evidence_available=visual_evidence,
-        rationale="Opus owns visual/interaction direction; optional Gemini comp generation visualizes the approved system; Gemini builds; fresh Claude judges rendered evidence. Static model identities come from orchestration-registry.json.",
+        rationale=(
+            "gemini-heavy quota policy: Gemini handles refine and surface reviews; Opus direction is reserved for substantial surface/redesign/creative-web contracts."
+            if policy=="gemini-heavy" else
+            "gemini-only quota policy: Gemini Neon/Carbon handles direction, build, and rendered review."
+            if policy=="gemini-only" else
+            "Opus owns visual/interaction direction; optional Gemini comp generation visualizes the approved system; Gemini builds; fresh Claude judges rendered evidence. Static model identities come from orchestration-registry.json."
+        ),
     )
 
 def self_test()->None:
     refine=route("refine",["inspo"],["browser"],image_generation_available=True)
     assert refine.director_model=="claude-opus-5-5" and refine.builder_model=="gemini-4-neon-medium"
     assert refine.reviewer_model=="sonnet" and not refine.comp_enabled
+    refine_gh=route("refine",[],["browser"],policy="gemini-heavy")
+    assert refine_gh.director_engine=="gemini" and refine_gh.reviewer_engine=="gemini"
+    surface_gh=route("surface",[],["browser"],policy="gemini-heavy")
+    assert surface_gh.director_engine=="claude" and surface_gh.reviewer_engine=="gemini" and surface_gh.reviewer_model=="gemini-4-carbon-high"
     surface=route("surface",[],["browser"],image_generation_available=True)
     assert surface.comp_enabled and surface.comp_generator_model=="gemini-4-neon-medium"
     creative=route("surface",["inspo"],["browser"],creative=True,image_generation_available=True)
@@ -124,6 +152,7 @@ def main()->int:
     ap.add_argument("--self-test",action="store_true")
     ap.add_argument("--scope",choices=sorted(AUTO_COMP),default="surface")
     ap.add_argument("--creative",action="store_true")
+    ap.add_argument("--policy",choices=("hybrid","gemini-heavy","gemini-only"),default="hybrid")
     ap.add_argument("--claude-capability",action="append",default=[])
     ap.add_argument("--gemini-capability",action="append",default=[])
     ap.add_argument("--comp",choices=("auto","require","skip"),default="auto")
@@ -138,6 +167,7 @@ def main()->int:
         args.scope,args.claude_capability,args.gemini_capability,
         comp_policy=args.comp,image_generation_available=args.image_generation_available,
         image_generation_model=args.image_model,image_edit_model=args.image_edit_model,creative=args.creative,
+        policy=args.policy,
     )
     if args.json: print(json.dumps(asdict(result),indent=2,ensure_ascii=False))
     else: print(f"{result.task_kind}/{result.scope}: director={result.director_model} comp={'on' if result.comp_enabled else 'off'} builder={result.builder_model} reviewer={result.reviewer_model}")

@@ -38,7 +38,7 @@ Not every encounter needs every beat, but pacing should be intentional.
 
 ## Delegation
 
-Opus 5.5 owns spatial/gameplay direction and acceptance. Gemini GPT-6.1 Neon may execute bounded Godot/Blender blockout, collision/navmesh, spawn placement, exact metrics and repetitive scene wiring.
+Opus 5.5 owns spatial/gameplay direction and acceptance. Gemini 4 Neon may execute bounded Godot/Blender blockout, collision/navmesh, spawn placement, exact metrics and repetitive scene wiring.
 
 If only Gemini has Godot/Blender, Opus writes the blockout packet and reviews the real scene.
 

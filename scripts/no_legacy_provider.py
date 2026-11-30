@@ -6,12 +6,22 @@ from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
 RUNTIME=[
- "scripts/gemini_worker.py", "scripts/claude_review_worker.py",
+ "scripts/agy_models.py", "scripts/gemini_worker.py", "scripts/claude_review_worker.py",
  "scripts/model_router.py", "scripts/review_router.py", "scripts/route_task.py",
  "scripts/game_asset_router.py", "scripts/web_design_router.py", "scripts/capabilities.py",
  "scripts/run_state.py", "scripts/behavior_eval.py", "scripts/orchestrator_guard.py",
- "scripts/gemini_claude_router.py", "orchestration-registry.json",
+ "scripts/antigravity_guard.py", "scripts/gemini_claude_router.py", "orchestration-registry.json",
 ]
+FORBIDDEN_MARKERS = ("codex", "gpt-6")
+
+
+def _has_forbidden(text: str) -> str | None:
+    low = text.lower()
+    for marker in FORBIDDEN_MARKERS:
+        if marker in low:
+            return marker
+    return None
+
 
 def check(root):
     errors=[]
@@ -21,24 +31,30 @@ def check(root):
         path=root/relative
         if not path.is_file():
             errors.append(f"missing runtime {relative}")
-        elif "codex" in path.read_text(encoding="utf-8").lower():
-            errors.append(f"legacy provider string in executable route {relative}")
+        else:
+            hit = _has_forbidden(path.read_text(encoding="utf-8"))
+            if hit:
+                errors.append(f"legacy provider string ({hit}) in executable route {relative}")
     # User-facing instructions must not route back to the retired engine.
     for folder in ("skills", "agents", "references"):
         for path in (root/folder).rglob("*.md"):
-            if "codex" in path.read_text(encoding="utf-8").lower():
-                errors.append(f"legacy provider instruction: {path.relative_to(root)}")
+            hit = _has_forbidden(path.read_text(encoding="utf-8"))
+            if hit:
+                errors.append(f"legacy provider instruction ({hit}): {path.relative_to(root)}")
     for file in ("README.md", "GEMINI.md", "rules/AGENTS.md"):
         path=root/file
-        if path.is_file() and "codex" in path.read_text(encoding="utf-8").lower():
-            errors.append(f"legacy provider instruction: {file}")
+        if path.is_file():
+            hit = _has_forbidden(path.read_text(encoding="utf-8"))
+            if hit:
+                errors.append(f"legacy provider instruction ({hit}): {file}")
     # Sweep committed fixtures and tests too: migration must not keep hidden
     # references to retired providers in active validation contracts.
     for folder in ("evals", "tests", "benchmarks", ".claude-plugin", ".antigravity-plugin"):
         for path in (root/folder).rglob("*"):
             if path.is_file() and path.suffix in (".md", ".py", ".json", ".yaml", ".yml"):
-                if "codex" in path.read_text(encoding="utf-8").lower():
-                    errors.append(f"legacy provider fixture: {path.relative_to(root)}")
+                hit = _has_forbidden(path.read_text(encoding="utf-8"))
+                if hit:
+                    errors.append(f"legacy provider fixture ({hit}): {path.relative_to(root)}")
     return errors
 
 def main():

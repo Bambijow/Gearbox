@@ -11,33 +11,154 @@ import sys
 import tempfile
 from pathlib import Path
 
-FRONT = {"issue", "loop", "flow", "resume", "continue-pr", "autopilot", "reverse"}
-MUTATIONS = {"write_to_file", "replace_file_content", "multi_replace_file_content"}
-READ = {"pwd", "ls", "rg", "grep", "head", "tail", "cat", "wc", "stat", "realpath"}
-SCRIPTS = {"run_state.py", "route_task.py", "gemini_worker.py", "claude_review_worker.py", "gemini_claude_router.py", "worktree_manager.py", "issue_preflight.py", "evidence.py", "child_jobs.py", "usage_ledger.py", "autopilot.py"}
+FRONT = {"issue", "loop", "flow", "brainstorm", "resume", "continue-pr", "autopilot", "reverse"}
+MUTATIONS = {"write_to_file", "replace_file_content", "multi_replace_file_content", "Write", "Edit", "NotebookEdit"}
+READ = {"pwd", "ls", "rg", "grep", "head", "tail", "cat", "wc", "stat", "realpath", "find"}
+SCRIPTS = {
+    "agy_models.py", "antigravity_guard.py", "api_reconstruct.py", "autopilot.py",
+    "capabilities.py", "change_surface.py", "child_jobs.py", "claude_review_worker.py",
+    "cochange_diagnostic.py", "context_compiler.py", "contract_challenge.py",
+    "coverage_matrix.py", "decision_trace.py", "evidence.py", "evidence_deps.py",
+    "experience_bundle.py", "final_review_router.py", "finding_registry.py",
+    "frontier_scheduler.py", "game_asset_router.py", "gate_result.py",
+    "gemini_claude_router.py", "gemini_worker.py", "inspect_run.py",
+    "investigation_plan.py", "invocation_fingerprint.py", "issue_preflight.py",
+    "migrate_legacy.py", "model_router.py", "orchestrator_guard.py", "plan_guard.py",
+    "pr_body_guard.py", "pr_report_guard.py", "precompute.py", "probe_plan.py",
+    "product_quality_router.py", "quality_depth.py", "quality_plan.py",
+    "readonly_pack.py", "reconstruction.py", "redact.py", "repair_findings.py",
+    "repo_facts_cache.py", "result_cache.py", "retro_bundle.py", "review_plan.py",
+    "review_router.py", "route_task.py", "routing_advisor.py", "run_state.py",
+    "seo_check.py", "solution_refs.py", "solutions_audit.py", "solutions_index.py",
+    "test_impact.py", "usage_ledger.py", "verification_plan.py",
+    "video_model_router.py", "web_design_router.py", "worktree_manager.py",
+}
+SAFE_GH_PAIRS = {
+    ("issue", "view"), ("issue", "list"), ("issue", "create"),
+    ("pr", "view"), ("pr", "checks"), ("pr", "diff"), ("pr", "list"),
+    ("run", "view"), ("run", "list"), ("auth", "status"),
+}
+
+
+def _workspace_roots(event):
+    roots = event.get("workspacePaths") or []
+    out = []
+    if isinstance(roots, list):
+        for item in roots:
+            if isinstance(item, str) and item.strip():
+                out.append(Path(item).resolve())
+    cwd = event.get("cwd")
+    if not out and isinstance(cwd, str) and cwd.strip():
+        out.append(Path(cwd).resolve())
+    return out
 
 
 def marker(event):
-    roots = event.get("workspacePaths") or []
-    sid = event.get("conversationId")
-    if not isinstance(roots, list) or not roots or not isinstance(roots[0], str) or not isinstance(sid, str) or not sid:
+    roots = _workspace_roots(event)
+    sid = event.get("conversationId") or event.get("session_id")
+    if not roots or not isinstance(sid, str) or not sid:
         return None
-    digest = hashlib.sha256((str(Path(roots[0]).resolve()) + "\n" + sid).encode()).hexdigest()
+    digest = hashlib.sha256((str(roots[0]) + "\n" + sid).encode()).hexdigest()
     return Path(tempfile.gettempdir()) / "gearbox-antigravity" / (digest + ".json")
 
 
 def front_door(event):
-    prompt = event.get("lastUserInput", "")
+    prompt = event.get("lastUserInput", "") or event.get("command_name", "")
     if not isinstance(prompt, str):
         return None
-    match = re.match(r"^\s*/(?:gearbox[:./-])?([a-z][a-z-]+)\b", prompt)
-    return match.group(1) if match else None
+    match = re.match(r"^\s*/?(?:gearbox[:./-])?([a-z][a-z-]+)\b", prompt)
+    if not match:
+        return None
+    # Require explicit leading slash for free-form lastUserInput to avoid false positives.
+    if event.get("lastUserInput") and not re.match(r"^\s*/", prompt):
+        return None
+    return match.group(1)
+
+
+def _load_simple_config(root: Path) -> dict[str, str]:
+    cfg = root / ".gearbox" / "config.md"
+    if not cfg.is_file():
+        return {}
+    out: dict[str, str] = {}
+    text = cfg.read_text(encoding="utf-8", errors="replace")
+    if not text.startswith("---"):
+        return out
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return out
+    for line in parts[1].splitlines():
+        if not line or line[0].isspace() or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        val = val.strip().strip('"').strip("'")
+        if key.strip() in {"specs_dir", "plans_dir"} and val:
+            out[key.strip()] = val
+    return out
+
+
+def _allowed_write_roots(roots: list[Path]) -> list[Path]:
+    allowed: list[Path] = []
+    for root in roots:
+        cfg = _load_simple_config(root)
+        allowed.append((root / ".gearbox" / "runs").resolve())
+        allowed.append((root / cfg.get("specs_dir", "docs/engineering/specs")).resolve())
+        allowed.append((root / cfg.get("plans_dir", "docs/engineering/plans")).resolve())
+    return allowed
+
+
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def edit_allowed(event, args) -> tuple[bool, str]:
+    if not isinstance(args, dict):
+        return False, "Missing file target for main-thread write"
+    raw = (
+        args.get("TargetFile")
+        or args.get("AbsolutePath")
+        or args.get("file_path")
+        or args.get("path")
+    )
+    if not isinstance(raw, str) or not raw.strip():
+        return False, "Missing file target for main-thread write"
+    roots = _workspace_roots(event)
+    if not roots:
+        return False, "No workspace root available to validate write target"
+    target = Path(raw)
+    if not target.is_absolute():
+        target = roots[0] / target
+    resolved = target.resolve()
+    for allowed_root in _allowed_write_roots(roots):
+        if _inside(resolved, allowed_root):
+            return True, "Orchestration artifact/spec/plan write allowed"
+    return False, f"Delegate product edits to a worker: {resolved}"
+
+
+def _safe_git(argv: list[str]) -> bool:
+    offset = 3 if len(argv) > 3 and argv[1] == "-C" else 1
+    if len(argv) <= offset:
+        return False
+    sub = argv[offset]
+    rest = argv[offset + 1:]
+    if sub in {"status", "diff", "show", "log", "rev-parse", "ls-files", "merge-base", "cat-file", "diff-tree", "check-ignore", "name-rev"}:
+        return True
+    if sub == "remote":
+        return rest in (["-v"], ["get-url", "origin"]) or (len(rest) >= 2 and rest[0] == "get-url")
+    if sub == "branch":
+        return rest == ["--show-current"]
+    if sub == "worktree":
+        return bool(rest) and rest[0] == "list"
+    return False
 
 
 def shell_allowed(command):
     if not isinstance(command, str) or not command.strip():
         return False
-    if any(c in command for c in ("\n", "\r", ";", "|", "<", ">", chr(96))) or "&&" in command or "$(" in command:
+    if any(c in command for c in ("\n", "\r", ";", "|", "<", ">", chr(96))) or "&&" in command or "||" in command or "$(" in command:
         return False
     try:
         argv = shlex.split(command, posix=os.name != "nt")
@@ -47,10 +168,15 @@ def shell_allowed(command):
         return False
     exe = Path(argv[0].strip('"\'')).name.lower()
     if exe in READ:
+        if exe == "find" and any(tok in {"-delete", "-exec", "-execdir", "-ok", "-okdir"} for tok in argv[1:]):
+            return False
         return True
-    if exe == "git":
-        offset = 3 if len(argv) > 3 and argv[1] == "-C" else 1
-        return len(argv) > offset and argv[offset] in {"status", "diff", "show", "log", "rev-parse", "ls-files", "merge-base", "cat-file", "diff-tree", "check-ignore"}
+    if exe in {"git", "git.exe"}:
+        return _safe_git(argv)
+    if exe in {"gh", "gh.exe"}:
+        return len(argv) >= 3 and (argv[1], argv[2]) in SAFE_GH_PAIRS
+    if exe in {"agy", "agy.exe", "agy.cmd"}:
+        return len(argv) == 2 and argv[1] == "models"
     if exe in {"python", "python3", "python.exe", "python3.exe"} and len(argv) > 1:
         script = argv[1].strip('"\'').replace("\\", "/")
         return "/scripts/" in script and Path(script).name in SCRIPTS
@@ -60,22 +186,30 @@ def shell_allowed(command):
 def evaluate(event, active):
     if not active:
         return {"decision": "allow", "reason": "No active Gearbox guarded run"}
+    if event.get("agent_id") or event.get("subagentId") or event.get("isSubagent"):
+        return {"decision": "allow", "reason": "Subagent execution is outside main control-plane write ban"}
     call = event.get("toolCall") or {}
     name = call.get("name")
     args = call.get("args") or {}
     if name in MUTATIONS:
-        return {"decision": "deny", "reason": "Delegate product edits to a worker"}
-    if name == "run_command" and (not isinstance(args, dict) or not shell_allowed(args.get("CommandLine", ""))):
-        return {"decision": "deny", "reason": "Orchestrator shell command is not approved"}
+        ok, reason = edit_allowed(event, args)
+        return {"decision": "allow" if ok else "deny", "reason": reason}
+    if name in {"run_command", "Bash"}:
+        cmd = args.get("CommandLine") if isinstance(args, dict) else ""
+        if not cmd and isinstance(args, dict):
+            cmd = args.get("command", "")
+        if not shell_allowed(cmd):
+            return {"decision": "deny", "reason": "Orchestrator shell command is not approved"}
     return {"decision": "allow", "reason": "Allowed by Gearbox"}
 
 
 def run(mode, event):
     path = marker(event)
     if mode == "activate":
-        if path and front_door(event) in FRONT:
+        cmd = front_door(event)
+        if path and cmd in FRONT:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"command": front_door(event)}), encoding="utf-8")
+            path.write_text(json.dumps({"command": cmd}), encoding="utf-8")
         return {}
     if mode == "deactivate":
         if path:
@@ -87,19 +221,38 @@ def run(mode, event):
 
 
 def self_test():
-    event = {"conversationId": "s", "workspacePaths": ["/tmp/project"], "lastUserInput": "/gearbox:issue 7"}
-    assert front_door(event) == "issue"
-    assert shell_allowed("git status")
-    assert shell_allowed("python3 /plugin/scripts/gemini_worker.py --self-test")
-    assert shell_allowed("python3 /plugin/scripts/autopilot.py queue owner/repo")
-    assert shell_allowed("python /plugin/scripts/autopilot.py run owner/repo --resume-issue 2 --answer pk-cooldown=between-steps")
-    for command in ("git add .", "rm -rf .", "python3 foo.py", "git status && touch a"):
-        assert not shell_allowed(command)
-    event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": "src/x"}}
-    assert evaluate(event, True)["decision"] == "deny"
-    assert evaluate(event, False)["decision"] == "allow"
-    event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "rm -rf src"}}
-    assert evaluate(event, True)["decision"] == "deny"
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        event = {"conversationId": "s", "workspacePaths": [str(root)], "lastUserInput": "/gearbox:issue 7"}
+        assert front_door(event) == "issue"
+        assert front_door({"lastUserInput": "issue 7"}) is None
+        assert shell_allowed("git status")
+        assert shell_allowed("git worktree list")
+        assert shell_allowed("gh issue view 7 --json title,body")
+        assert shell_allowed("agy models")
+        assert shell_allowed("python3 /plugin/scripts/gemini_worker.py --self-test")
+        assert shell_allowed("python3 /plugin/scripts/model_router.py --self-test")
+        assert shell_allowed("python3 /plugin/scripts/autopilot.py queue owner/repo")
+        assert shell_allowed("python /plugin/scripts/autopilot.py run owner/repo --resume-issue 2 --answer pk-cooldown=between-steps")
+        for command in ("git add .", "rm -rf .", "python3 foo.py", "git status && touch a", "agy -p hi", "find . -delete"):
+            assert not shell_allowed(command), command
+        # Product write denied
+        event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / "src/x.lua")}}
+        assert evaluate(event, True)["decision"] == "deny"
+        assert evaluate(event, False)["decision"] == "allow"
+        # Orchestration writes allowed (.gearbox/runs, specs, plans)
+        event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / ".gearbox/runs/issue-7/dag.yaml")}}
+        assert evaluate(event, True)["decision"] == "allow"
+        event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / "docs/engineering/specs/s.md")}}
+        assert evaluate(event, True)["decision"] == "allow"
+        # Path traversal denied
+        event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / ".gearbox/runs/../../../src/x.lua")}}
+        assert evaluate(event, True)["decision"] == "deny"
+        # Subagent allowed
+        sub_event = {**event, "isSubagent": True, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(root / "src/x.lua")}}}
+        assert evaluate(sub_event, True)["decision"] == "allow"
+        event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "rm -rf src"}}
+        assert evaluate(event, True)["decision"] == "deny"
     print("PASS: antigravity guard self-test")
 
 

@@ -4,7 +4,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 ./scripts/antigravity_guard.py activate",
+        "command": "python3 \"${PLUGIN_ROOT}/scripts/antigravity_guard.py\" activate",
         "timeout": 5
       }
     ],
@@ -14,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./scripts/antigravity_guard.py check",
+            "command": "python3 \"${PLUGIN_ROOT}/scripts/antigravity_guard.py\" check",
             "timeout": 5
           }
         ]
@@ -23,7 +23,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ./scripts/antigravity_guard.py deactivate",
+        "command": "python3 \"${PLUGIN_ROOT}/scripts/antigravity_guard.py\" deactivate",
         "timeout": 5
       }
     ]

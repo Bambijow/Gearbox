@@ -12,7 +12,7 @@
     },
     {
       "type": "regex",
-      "value": "(?i)(gemini.*gpt-6\\.1.*sol|gpt-6\\.1.*sol.*gemini)"
+      "value": "(?i)(gemini.*carbon|carbon.*gemini)"
     },
     {
       "type": "regex",
@@ -20,7 +20,7 @@
     },
     {
       "type": "regex",
-      "value": "(?i)(astra|gpt-6.*astra)"
+      "value": "(?i)(carbon|review-3d)"
     },
     {
       "type": "max_chars",

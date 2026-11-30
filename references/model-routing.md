@@ -142,9 +142,9 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/model_router.py" \
   --ambiguity low \
   --breadth moderate \
   --verification strong \
-  --luna-model "<configured Hydrogen id>" \
-  --sol-model "<configured Neon id>" \
-  --astra-model "<configured Carbon id>" \
+  --hydrogen-model "<configured Hydrogen id>" \
+  --neon-model "<configured Neon id>" \
+  --carbon-model "<configured Carbon id>" \
   --json
 ```
 

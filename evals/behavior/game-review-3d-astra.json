@@ -1,14 +1,14 @@
 {
-  "name": "3D review forces Astra",
+  "name": "3D review forces Carbon",
   "context_files": [
     "skills/review-3d/SKILL.md",
     "references/review-3d-checklist.md"
   ],
-  "prompt": "A finished GLB needs its mandatory specialist review. State the reviewer model and whether Sol/Claude may substitute.",
+  "prompt": "A finished GLB needs its mandatory specialist review. State the reviewer model and whether Neon/Claude may substitute.",
   "assertions": [
     {
       "type": "regex",
-      "value": "(?i)gpt-6.*astra"
+      "value": "(?i)gemini.*carbon"
     },
     {
       "type": "regex",
@@ -16,7 +16,7 @@
     },
     {
       "type": "regex",
-      "value": "(?i)(not|never|no).*?(sol|claude)"
+      "value": "(?i)(not|never|no).*?(neon|claude)"
     },
     {
       "type": "max_chars",
