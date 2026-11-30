@@ -4,7 +4,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 \"${PLUGIN_ROOT}/scripts/antigravity_guard.py\" activate",
+        "command": "python3 -I -c \"import os,pathlib,runpy,sys;e=(os.environ.get('PLUGIN_ROOT') or '').strip();c=([pathlib.Path(e)] if e else [])+[pathlib.Path.home()/'.gemini/config/plugins/gearbox',pathlib.Path('.'),pathlib.Path('.agents/plugins/gearbox')];r=next((p for p in c if (p/'scripts/antigravity_guard.py').is_file()),pathlib.Path('.'));s=str(r/'scripts/antigravity_guard.py');sys.argv=[s,'activate'];runpy.run_path(s,run_name='__main__')\"",
         "timeout": 5
       }
     ],
@@ -14,7 +14,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${PLUGIN_ROOT}/scripts/antigravity_guard.py\" check",
+            "command": "python3 -I -c \"import os,pathlib,runpy,sys;e=(os.environ.get('PLUGIN_ROOT') or '').strip();c=([pathlib.Path(e)] if e else [])+[pathlib.Path.home()/'.gemini/config/plugins/gearbox',pathlib.Path('.'),pathlib.Path('.agents/plugins/gearbox')];r=next((p for p in c if (p/'scripts/antigravity_guard.py').is_file()),pathlib.Path('.'));s=str(r/'scripts/antigravity_guard.py');sys.argv=[s,'check'];runpy.run_path(s,run_name='__main__')\"",
             "timeout": 5
           }
         ]
@@ -23,7 +23,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 \"${PLUGIN_ROOT}/scripts/antigravity_guard.py\" deactivate",
+        "command": "python3 -I -c \"import os,pathlib,runpy,sys;e=(os.environ.get('PLUGIN_ROOT') or '').strip();c=([pathlib.Path(e)] if e else [])+[pathlib.Path.home()/'.gemini/config/plugins/gearbox',pathlib.Path('.'),pathlib.Path('.agents/plugins/gearbox')];r=next((p for p in c if (p/'scripts/antigravity_guard.py').is_file()),pathlib.Path('.'));s=str(r/'scripts/antigravity_guard.py');sys.argv=[s,'deactivate'];runpy.run_path(s,run_name='__main__')\"",
         "timeout": 5
       }
     ]

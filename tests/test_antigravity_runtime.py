@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -82,8 +83,17 @@ class AntigravityGuardTests(unittest.TestCase):
                 ):
                     check_ev = {**ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
                     self.assertEqual(antigravity_guard.run("check", check_ev)["decision"], "allow", cmd)
-                # Arbitrary or mutating commands denied
-                for cmd in ("git commit -m x", "npm test", "agy -p 'edit code'", "rm -rf resources", "gh pr merge 1"):
+                # Arbitrary, mutating, or writable-root Python script commands denied
+                for cmd in (
+                    "git commit -m x",
+                    "npm test",
+                    "agy -p 'edit code'",
+                    "rm -rf resources",
+                    "gh pr merge 1",
+                    "git status & rm -rf resources",
+                    "python3 custom/plans/scripts/agy_models.py discover",
+                    f'python3 "{root / "custom/specs/scripts/agy_models.py"}" discover',
+                ):
                     check_ev = {**ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
                     self.assertEqual(antigravity_guard.run("check", check_ev)["decision"], "deny", cmd)
             finally:
@@ -390,6 +400,133 @@ class AntigravityBundleTests(unittest.TestCase):
             fm = model_3d_skill.split("---", 2)[1]
             self.assertNotIn("claude-opus", fm)
             self.assertIn("references/antigravity-runtime.md", (out / "agents" / "gearbox-orchestrator.md").read_text(encoding="utf-8"))
+            issue_skill = (out / "skills" / "issue" / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("$HOME/.gemini/config/plugins/gearbox/scripts/run_state.py", issue_skill)
+            self.assertNotIn("${PLUGIN_ROOT}", issue_skill)
+            self.assertNotIn("${CLAUDE_PLUGIN_ROOT}", issue_skill)
+
+            # Injecting ${PLUGIN_ROOT} into bundled skill or reference is rejected by validate_bundle
+            (out / "references" / "antigravity-runtime.md").write_text(
+                'python3 "${PLUGIN_ROOT}/scripts/agy_models.py" discover\n', encoding="utf-8"
+            )
+            ref_errors = antigravity_validate.validate_bundle(out)
+            self.assertTrue(any("${PLUGIN_ROOT}" in e for e in ref_errors), ref_errors)
+
+    def test_hooks_json_commands_execute_from_plugin_root_and_workspace_root(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            bundle_dir = build_antigravity.build(base / "gearbox-plugin")
+            fake_home = base / "fake_home"
+            home_bundle_dir = build_antigravity.build(fake_home / ".gemini" / "config" / "plugins" / "gearbox")
+            self.assertTrue((home_bundle_dir / "scripts" / "antigravity_guard.py").is_file())
+            empty_home = base / "empty_home"
+            empty_home.mkdir()
+
+            workspace_dir = base / "workspace"
+            workspace_dir.mkdir()
+            # Plant rogue stdlib shadow (json.py) and rogue workspace guard script to prove -I and precedence defeat both
+            (workspace_dir / "json.py").write_text('raise RuntimeError("hijacked")\n', encoding="utf-8")
+            (workspace_dir / "scripts").mkdir()
+            (workspace_dir / "scripts" / "antigravity_guard.py").write_text(
+                "import sys\nsys.exit(99)\n", encoding="utf-8"
+            )
+
+            hooks_data = json.loads((bundle_dir / "hooks.json").read_text(encoding="utf-8"))
+            group = hooks_data["gearbox-control-plane"]
+            commands = {
+                "activate": group["PreInvocation"][0]["command"],
+                "check": group["PreToolUse"][0]["hooks"][0]["command"],
+                "deactivate": group["Stop"][0]["command"],
+            }
+            for mode, raw_cmd in commands.items():
+                self.assertNotIn("$", raw_cmd, mode)
+                self.assertNotIn("%", raw_cmd, mode)
+                self.assertNotIn("\\", raw_cmd, mode)
+
+            clean_env = {k: v for k, v in os.environ.items() if k != "PLUGIN_ROOT"}
+            clean_env["PYTHONPATH"] = str(workspace_dir)
+            empty_home_env = {**clean_env, "HOME": str(empty_home), "USERPROFILE": str(empty_home)}
+            fake_home_env = {**clean_env, "HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+
+            scenarios = [
+                ("plugin_root_cwd_no_env", bundle_dir, empty_home_env),
+                ("workspace_cwd_with_plugin_root_env", workspace_dir, {**empty_home_env, "PLUGIN_ROOT": str(bundle_dir)}),
+                ("workspace_cwd_with_home_plugin_and_rogue_workspace", workspace_dir, fake_home_env),
+            ]
+
+            def invoke_hook(mode: str, payload: dict, *, cwd: Path, env: dict[str, str]) -> dict:
+                argv = shlex.split(commands[mode])
+                self.assertEqual(argv[:2], ["python3", "-I"])
+                argv[0] = sys.executable
+                proc = subprocess.run(
+                    argv,
+                    input=json.dumps(payload),
+                    cwd=cwd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, f"{mode} failed in {cwd}: {proc.stderr}")
+                return json.loads(proc.stdout)
+
+            for label, run_cwd, run_env in scenarios:
+                conv_id = f"conv-{label}"
+                activate_ev = {
+                    "conversationId": conv_id,
+                    "workspacePaths": [str(workspace_dir)],
+                    "lastUserInput": "/gearbox:issue 99",
+                }
+                self.assertEqual(invoke_hook("activate", activate_ev, cwd=run_cwd, env=run_env), {}, label)
+                try:
+                    deny_ev = {
+                        "conversationId": conv_id,
+                        "workspacePaths": [str(workspace_dir)],
+                        "toolCall": {
+                            "name": "write_to_file",
+                            "args": {"TargetFile": str(workspace_dir / "src" / "main.py")},
+                        },
+                    }
+                    self.assertEqual(invoke_hook("check", deny_ev, cwd=run_cwd, env=run_env)["decision"], "deny", label)
+
+                    allow_orch_ev = {
+                        "conversationId": conv_id,
+                        "workspacePaths": [str(workspace_dir)],
+                        "toolCall": {
+                            "name": "write_to_file",
+                            "args": {"TargetFile": str(workspace_dir / ".gearbox" / "runs" / "issue-99" / "state.json")},
+                        },
+                    }
+                    self.assertEqual(invoke_hook("check", allow_orch_ev, cwd=run_cwd, env=run_env)["decision"], "allow", label)
+
+                    for shell_cmd in (
+                        "py -3 scripts/agy_models.py discover",
+                        'python "C:\\Users\\bambi\\.gemini\\config\\plugins\\gearbox\\scripts\\agy_models.py" discover',
+                        'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" discover',
+                    ):
+                        shell_ev = {
+                            "conversationId": conv_id,
+                            "workspacePaths": [str(workspace_dir)],
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": shell_cmd}},
+                        }
+                        self.assertEqual(
+                            invoke_hook("check", shell_ev, cwd=run_cwd, env=run_env)["decision"],
+                            "allow",
+                            f"{label}: {shell_cmd}",
+                        )
+                finally:
+                    self.assertEqual(
+                        invoke_hook(
+                            "deactivate",
+                            {"conversationId": conv_id, "workspacePaths": [str(workspace_dir)]},
+                            cwd=run_cwd,
+                            env=run_env,
+                        ),
+                        {},
+                        label,
+                    )
+
+                # After deactivate, product file edits are no longer blocked
+                self.assertEqual(invoke_hook("check", deny_ev, cwd=run_cwd, env=run_env)["decision"], "allow", label)
 
 
 class LowTokenModeTests(unittest.TestCase):

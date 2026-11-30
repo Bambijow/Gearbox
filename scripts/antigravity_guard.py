@@ -155,10 +155,25 @@ def _safe_git(argv: list[str]) -> bool:
     return False
 
 
+def _python_script_arg(argv: list[str]) -> str | None:
+    exe = Path(argv[0].strip('"\'').replace("\\", "/")).name.lower()
+    if exe not in {"python", "python3", "python.exe", "python3.exe", "py", "py.exe"} or len(argv) <= 1:
+        return None
+    idx = 1
+    if exe in {"py", "py.exe"} and re.fullmatch(r"-3(?:\.\d+(?:-(?:32|64))?)?", argv[1].strip('"\'')):
+        if len(argv) <= 2:
+            return None
+        idx = 2
+    raw = argv[idx].strip('"\'')
+    if '"' in raw or "'" in raw:
+        return None
+    return re.sub(r"/+", "/", raw.replace("\\", "/"))
+
+
 def shell_allowed(command):
     if not isinstance(command, str) or not command.strip():
         return False
-    if any(c in command for c in ("\n", "\r", ";", "|", "<", ">", chr(96))) or "&&" in command or "||" in command or "$(" in command:
+    if any(c in command for c in ("\n", "\r", ";", "|", "&", "^", "<", ">", chr(96))) or "$(" in command:
         return False
     try:
         argv = shlex.split(command, posix=os.name != "nt")
@@ -166,9 +181,12 @@ def shell_allowed(command):
         return False
     if not argv:
         return False
-    exe = Path(argv[0].strip('"\'')).name.lower()
+    exe = Path(argv[0].strip('"\'').replace("\\", "/")).name.lower()
     if exe in READ:
-        if exe == "find" and any(tok in {"-delete", "-exec", "-execdir", "-ok", "-okdir"} for tok in argv[1:]):
+        if exe == "find" and any(
+            tok.replace('"', "").replace("'", "") in {"-delete", "-exec", "-execdir", "-ok", "-okdir"}
+            for tok in argv[1:]
+        ):
             return False
         return True
     if exe in {"git", "git.exe"}:
@@ -177,10 +195,55 @@ def shell_allowed(command):
         return len(argv) >= 3 and (argv[1], argv[2]) in SAFE_GH_PAIRS
     if exe in {"agy", "agy.exe", "agy.cmd"}:
         return len(argv) == 2 and argv[1] == "models"
-    if exe in {"python", "python3", "python.exe", "python3.exe"} and len(argv) > 1:
-        script = argv[1].strip('"\'').replace("\\", "/")
-        return "/scripts/" in script and Path(script).name in SCRIPTS
+    script = _python_script_arg(argv)
+    if script is not None:
+        parts = script.split("/")
+        if ".." in parts or ".gearbox" in parts:
+            return False
+        return (
+            ("/scripts/" in script or script.startswith("scripts/"))
+            and Path(script).parent.name == "scripts"
+            and Path(script).name in SCRIPTS
+        )
     return False
+
+
+def _script_in_writable_roots(command: str, event, args) -> bool:
+    roots = _workspace_roots(event)
+    if not roots:
+        return False
+    try:
+        argv = shlex.split(command, posix=os.name != "nt")
+    except ValueError:
+        return False
+    if not argv:
+        return False
+    script = _python_script_arg(argv)
+    if script is None:
+        return False
+    write_roots = _allowed_write_roots(roots)
+    candidates: list[Path] = []
+    if script.startswith("~/"):
+        candidates.append((Path.home() / script[2:]).resolve())
+    elif script.startswith("$HOME/"):
+        candidates.append((Path.home() / script[len("$HOME/"):]).resolve())
+    elif script.upper().startswith("%USERPROFILE%/"):
+        candidates.append((Path.home() / script[len("%USERPROFILE%/"):]).resolve())
+    elif re.match(r"^[A-Za-z]:/", script):
+        if os.name == "nt":
+            candidates.append(Path(script).resolve())
+    elif Path(script).is_absolute():
+        candidates.append(Path(script).resolve())
+    else:
+        for root in roots:
+            candidates.append((root / script).resolve())
+        raw_cwd = args.get("Cwd") if isinstance(args, dict) else None
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            cmd_cwd = Path(raw_cwd.strip())
+            if not cmd_cwd.is_absolute():
+                cmd_cwd = roots[0] / cmd_cwd
+            candidates.append((cmd_cwd / script).resolve())
+    return any(_inside(candidate, wr) for candidate in candidates for wr in write_roots)
 
 
 def evaluate(event, active):
@@ -200,6 +263,11 @@ def evaluate(event, active):
             cmd = args.get("command", "")
         if not shell_allowed(cmd):
             return {"decision": "deny", "reason": "Orchestrator shell command is not approved"}
+        if _script_in_writable_roots(cmd, event, args):
+            return {
+                "decision": "deny",
+                "reason": "Orchestrator cannot execute scripts from writable spec/plan/run directories",
+            }
     return {"decision": "allow", "reason": "Allowed by Gearbox"}
 
 
@@ -234,7 +302,30 @@ def self_test():
         assert shell_allowed("python3 /plugin/scripts/model_router.py --self-test")
         assert shell_allowed("python3 /plugin/scripts/autopilot.py queue owner/repo")
         assert shell_allowed("python /plugin/scripts/autopilot.py run owner/repo --resume-issue 2 --answer pk-cooldown=between-steps")
-        for command in ("git add .", "rm -rf .", "python3 foo.py", "git status && touch a", "agy -p hi", "find . -delete"):
+        assert shell_allowed('python "C:\\Users\\bambi\\.gemini\\config\\plugins\\gearbox\\scripts\\agy_models.py" discover')
+        assert shell_allowed('python3 "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" discover')
+        assert shell_allowed("py -3 scripts/agy_models.py discover")
+        assert shell_allowed('py.exe -3.15-64 "C:\\Users\\bambi\\.gemini\\config\\plugins\\gearbox\\scripts\\agy_models.py" discover')
+        assert shell_allowed("python3 scripts/agy_models.py discover")
+        assert shell_allowed("python3 .agents/plugins/gearbox/scripts/agy_models.py discover")
+        for command in (
+            "git add .",
+            "rm -rf .",
+            "python3 foo.py",
+            "py -3",
+            "py -3 foo.py",
+            "py -3 -c 'import os'",
+            "python3 scripts/../../evil/agy_models.py",
+            "python3 scripts/../../evil/scripts/agy_models.py",
+            'python3 scripts/".."/".."/evil/scripts/agy_models.py',
+            "python3 .gearbox/runs/r1/scripts/agy_models.py",
+            "git status & rm -rf src",
+            "git status && touch a",
+            "agy -p hi",
+            "find . -delete",
+            'find . "-delete"',
+            "find . -^delete",
+        ):
             assert not shell_allowed(command), command
         # Product write denied
         event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / "src/x.lua")}}
@@ -245,6 +336,11 @@ def self_test():
         assert evaluate(event, True)["decision"] == "allow"
         event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / "docs/engineering/specs/s.md")}}
         assert evaluate(event, True)["decision"] == "allow"
+        # Write-then-exec inside writable spec/plan/run roots denied
+        event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "python3 docs/engineering/specs/scripts/agy_models.py discover"}}
+        res_spec_exec = evaluate(event, True)
+        assert res_spec_exec["decision"] == "deny", res_spec_exec
+        assert "writable spec/plan/run" in res_spec_exec["reason"], res_spec_exec
         # Path traversal denied
         event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / ".gearbox/runs/../../../src/x.lua")}}
         assert evaluate(event, True)["decision"] == "deny"

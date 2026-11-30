@@ -17,15 +17,23 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 DIRS = ("skills", "scripts", "references", "schemas", "rules")
 FILES = ("GEMINI.md", "hooks.json", "orchestration-registry.json", "prompt-budgets.json")
+ANTIGRAVITY_PLUGIN_PATH = "$HOME/.gemini/config/plugins/gearbox"
 
 
 def copytree(src, dest):
     shutil.copytree(src, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
 
 
+def _rewrite_plugin_root(text: str) -> str:
+    return (
+        text.replace("${CLAUDE_PLUGIN_ROOT}", ANTIGRAVITY_PLUGIN_PATH)
+        .replace("${PLUGIN_ROOT}", ANTIGRAVITY_PLUGIN_PATH)
+    )
+
+
 def _adapt_skill_for_antigravity(text: str) -> str:
     """Rewrite plugin-root variable and strip Claude-specific model/effort frontmatter pins."""
-    text = text.replace("${CLAUDE_PLUGIN_ROOT}", "${PLUGIN_ROOT}")
+    text = _rewrite_plugin_root(text)
     if not text.startswith("---"):
         return text
     lines = text.splitlines(keepends=True)
@@ -68,8 +76,9 @@ def build(destination: Path, orchestrator_model: str = "inherit"):
     # Rewrite plugin-root variable across bundled references as well.
     for ref in (destination / "references").glob("*.md"):
         text = ref.read_text(encoding="utf-8")
-        if "${CLAUDE_PLUGIN_ROOT}" in text:
-            ref.write_text(text.replace("${CLAUDE_PLUGIN_ROOT}", "${PLUGIN_ROOT}"), encoding="utf-8")
+        rewritten = _rewrite_plugin_root(text)
+        if rewritten != text:
+            ref.write_text(rewritten, encoding="utf-8")
 
     for name in FILES:
         src = ROOT / name
@@ -114,6 +123,8 @@ def self_test():
         assert len(list((out / "agents").glob("*.md"))) == 2
         assert "claude-opus" not in "\n".join(p.read_text(encoding="utf-8") for p in (out / "agents").glob("*.md"))
         assert "model: inherit" in (out / "agents" / "gearbox-orchestrator.md").read_text(encoding="utf-8")
+        assert ANTIGRAVITY_PLUGIN_PATH in (out / "skills" / "issue" / "SKILL.md").read_text(encoding="utf-8")
+        assert ANTIGRAVITY_PLUGIN_PATH in (out / "references" / "antigravity-runtime.md").read_text(encoding="utf-8")
         assert json.loads((out / "hooks.json").read_text(encoding="utf-8"))["gearbox-control-plane"]["enabled"]
         bundle_errors = antigravity_validate.validate_bundle(out)
         assert bundle_errors == [], bundle_errors
