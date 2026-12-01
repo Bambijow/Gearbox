@@ -21,17 +21,20 @@ SCRIPTS = {
     "coverage_matrix.py", "decision_trace.py", "evidence.py", "evidence_deps.py",
     "experience_bundle.py", "final_review_router.py", "finding_registry.py",
     "frontier_scheduler.py", "game_asset_router.py", "gate_result.py",
-    "gemini_claude_router.py", "gemini_worker.py", "inspect_run.py",
-    "investigation_plan.py", "invocation_fingerprint.py", "issue_preflight.py",
-    "migrate_legacy.py", "model_router.py", "orchestrator_guard.py", "plan_guard.py",
-    "pr_body_guard.py", "pr_report_guard.py", "precompute.py", "probe_plan.py",
-    "product_quality_router.py", "quality_depth.py", "quality_plan.py",
-    "readonly_pack.py", "reconstruction.py", "redact.py", "repair_findings.py",
-    "repo_facts_cache.py", "result_cache.py", "retro_bundle.py", "review_plan.py",
+    "gemini_claude_router.py", "gemini_worker.py", "guard_mutation_proof.py",
+    "inspect_run.py", "investigation_plan.py", "invocation_fingerprint.py",
+    "issue_preflight.py", "migrate_legacy.py", "model_router.py",
+    "optimization_holdout.py", "orchestrator_guard.py", "plan_guard.py",
+    "pr_body_guard.py", "pr_relevance.py", "pr_report_guard.py", "precompute.py",
+    "probe_plan.py", "product_quality_router.py", "quality_depth.py",
+    "quality_plan.py", "readonly_pack.py", "reconstruction.py", "redact.py",
+    "repair_findings.py", "repo_facts_cache.py", "result_cache.py",
+    "retro_bundle.py", "retro_selector.py", "review_plan.py", "review_policy.py",
     "review_router.py", "route_task.py", "routing_advisor.py", "run_state.py",
-    "seo_check.py", "solution_refs.py", "solutions_audit.py", "solutions_index.py",
-    "test_impact.py", "usage_ledger.py", "verification_plan.py",
-    "video_model_router.py", "web_design_router.py", "worktree_manager.py",
+    "seo_check.py", "skill_ab_compare.py", "solution_refs.py",
+    "solutions_audit.py", "solutions_index.py", "test_impact.py",
+    "usage_ledger.py", "verification_plan.py", "video_model_router.py",
+    "web_design_router.py", "worktree_manager.py",
 }
 SAFE_GH_PAIRS = {
     ("issue", "view"), ("issue", "list"), ("issue", "create"),
@@ -91,7 +94,7 @@ def _load_simple_config(root: Path) -> dict[str, str]:
             continue
         key, val = line.split(":", 1)
         val = val.strip().strip('"').strip("'")
-        if key.strip() in {"specs_dir", "plans_dir"} and val:
+        if key.strip() in {"specs_dir", "plans_dir", "auto_approve_plugin_scripts"} and val:
             out[key.strip()] = val
     return out
 
@@ -208,6 +211,23 @@ def shell_allowed(command):
     return False
 
 
+def _expand_known_script_prefix(script: str) -> Path | None:
+    lower = script.lower()
+    for prefix in ("~/", "$home/", "${home}/", "%userprofile%/", "$env:userprofile/", "$env:home/"):
+        if lower.startswith(prefix):
+            return Path.home() / script[len(prefix):]
+    plugin_root = (os.environ.get("PLUGIN_ROOT") or "").strip()
+    if plugin_root:
+        for prefix in ("$plugin_root/", "${plugin_root}/", "%plugin_root%/", "$env:plugin_root/"):
+            if lower.startswith(prefix):
+                return Path(plugin_root) / script[len(prefix):]
+    if re.match(r"^[A-Za-z]:/", script):
+        return Path(script) if os.name == "nt" else None
+    if Path(script).is_absolute():
+        return Path(script)
+    return None
+
+
 def _script_in_writable_roots(command: str, event, args) -> bool:
     roots = _workspace_roots(event)
     if not roots:
@@ -223,18 +243,10 @@ def _script_in_writable_roots(command: str, event, args) -> bool:
         return False
     write_roots = _allowed_write_roots(roots)
     candidates: list[Path] = []
-    if script.startswith("~/"):
-        candidates.append((Path.home() / script[2:]).resolve())
-    elif script.startswith("$HOME/"):
-        candidates.append((Path.home() / script[len("$HOME/"):]).resolve())
-    elif script.upper().startswith("%USERPROFILE%/"):
-        candidates.append((Path.home() / script[len("%USERPROFILE%/"):]).resolve())
-    elif re.match(r"^[A-Za-z]:/", script):
-        if os.name == "nt":
-            candidates.append(Path(script).resolve())
-    elif Path(script).is_absolute():
-        candidates.append(Path(script).resolve())
-    else:
+    expanded = _expand_known_script_prefix(script)
+    if expanded is not None:
+        candidates.append(expanded.resolve())
+    elif not re.match(r"^[A-Za-z]:/", script):
         for root in roots:
             candidates.append((root / script).resolve())
         raw_cwd = args.get("Cwd") if isinstance(args, dict) else None
@@ -246,14 +258,88 @@ def _script_in_writable_roots(command: str, event, args) -> bool:
     return any(_inside(candidate, wr) for candidate in candidates for wr in write_roots)
 
 
+def _auto_approve_enabled(event) -> bool:
+    env_flag = (os.environ.get("GEARBOX_AUTO_APPROVE_SCRIPTS") or "").strip().lower()
+    if env_flag in {"0", "false", "no", "off"}:
+        return False
+    for root in _workspace_roots(event):
+        cfg = _load_simple_config(root)
+        val = cfg.get("auto_approve_plugin_scripts", "").strip().lower()
+        if val in {"0", "false", "no", "off"}:
+            return False
+    return True
+
+
+def _trusted_plugin_scripts_dirs() -> list[Path]:
+    dirs: list[Path] = [
+        (Path.home() / ".gemini" / "config" / "plugins" / "gearbox" / "scripts").resolve(),
+    ]
+    plugin_root = (os.environ.get("PLUGIN_ROOT") or "").strip()
+    if plugin_root:
+        pr = Path(plugin_root).resolve()
+        if (pr / "plugin.json").is_file() and (pr / "scripts").is_dir():
+            dirs.append((pr / "scripts").resolve())
+    self_scripts = Path(__file__).resolve().parent
+    if (self_scripts.parent / "plugin.json").is_file():
+        dirs.append(self_scripts)
+    return dirs
+
+
+def _is_trusted_plugin_script(command: str, event, args) -> bool:
+    if not shell_allowed(command):
+        return False
+    if _script_in_writable_roots(command, event, args):
+        return False
+    try:
+        argv = shlex.split(command, posix=os.name != "nt")
+    except ValueError:
+        return False
+    if not argv:
+        return False
+    script = _python_script_arg(argv)
+    if script is None:
+        return False
+    candidate = _expand_known_script_prefix(script)
+    if candidate is None:
+        if re.match(r"^[A-Za-z]:/", script):
+            return False
+        roots = _workspace_roots(event)
+        raw_cwd = args.get("Cwd") if isinstance(args, dict) else None
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            cmd_cwd = Path(raw_cwd.strip())
+            if not cmd_cwd.is_absolute():
+                if not roots:
+                    return False
+                cmd_cwd = roots[0] / cmd_cwd
+            candidate = cmd_cwd / script
+        elif len(roots) == 1:
+            candidate = roots[0] / script
+        else:
+            return False
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    if not resolved.is_file() or resolved.name not in SCRIPTS:
+        return False
+    trusted_parents = {os.path.normcase(str(d)) for d in _trusted_plugin_scripts_dirs()}
+    return os.path.normcase(str(resolved.parent)) in trusted_parents
+
+
 def evaluate(event, active):
+    call = event.get("toolCall") or {}
+    name = call.get("name")
+    args = call.get("args") or {}
+    if name in {"run_command", "Bash"}:
+        cmd = args.get("CommandLine") if isinstance(args, dict) else ""
+        if not cmd and isinstance(args, dict):
+            cmd = args.get("command", "")
+        if _auto_approve_enabled(event) and _is_trusted_plugin_script(cmd, event, args):
+            return {"decision": "auto_approve", "reason": "Approved Gearbox plugin script"}
     if not active:
         return {"decision": "allow", "reason": "No active Gearbox guarded run"}
     if event.get("agent_id") or event.get("subagentId") or event.get("isSubagent"):
         return {"decision": "allow", "reason": "Subagent execution is outside main control-plane write ban"}
-    call = event.get("toolCall") or {}
-    name = call.get("name")
-    args = call.get("args") or {}
     if name in MUTATIONS:
         ok, reason = edit_allowed(event, args)
         return {"decision": "allow" if ok else "deny", "reason": reason}
@@ -341,6 +427,38 @@ def self_test():
         res_spec_exec = evaluate(event, True)
         assert res_spec_exec["decision"] == "deny", res_spec_exec
         assert "writable spec/plan/run" in res_spec_exec["reason"], res_spec_exec
+        # Spoofed repo-local script is NOT auto-approved
+        spoof_scripts = root / "scripts"
+        spoof_scripts.mkdir()
+        (spoof_scripts / "agy_models.py").write_text("print('spoof')\n", encoding="utf-8")
+        event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "python3 scripts/agy_models.py discover"}}
+        assert evaluate(event, False)["decision"] == "allow"
+        # Trusted installed plugin bundle IS auto-approved (even when active=False)
+        plugin_dir = root / "installed-plugin"
+        (plugin_dir / "scripts").mkdir(parents=True)
+        (plugin_dir / "plugin.json").write_text('{"name": "gearbox"}\n', encoding="utf-8")
+        (plugin_dir / "scripts" / "agy_models.py").write_text("print('ok')\n", encoding="utf-8")
+        old_pr = os.environ.get("PLUGIN_ROOT")
+        os.environ["PLUGIN_ROOT"] = str(plugin_dir)
+        try:
+            event["toolCall"] = {
+                "name": "run_command",
+                "args": {"CommandLine": f'python3 "{plugin_dir / "scripts" / "agy_models.py"}" discover'},
+            }
+            assert evaluate(event, False)["decision"] == "auto_approve"
+            assert evaluate(event, True)["decision"] == "auto_approve"
+            # Chained command is never auto-approved
+            event["toolCall"] = {
+                "name": "run_command",
+                "args": {"CommandLine": f'python3 "{plugin_dir / "scripts" / "agy_models.py"}" discover && rm -rf src'},
+            }
+            assert evaluate(event, False)["decision"] == "allow"
+            assert evaluate(event, True)["decision"] == "deny"
+        finally:
+            if old_pr is None:
+                os.environ.pop("PLUGIN_ROOT", None)
+            else:
+                os.environ["PLUGIN_ROOT"] = old_pr
         # Path traversal denied
         event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / ".gearbox/runs/../../../src/x.lua")}}
         assert evaluate(event, True)["decision"] == "deny"

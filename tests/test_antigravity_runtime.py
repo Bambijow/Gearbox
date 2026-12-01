@@ -102,6 +102,103 @@ class AntigravityGuardTests(unittest.TestCase):
             check_ev = {**ev, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(root / "resources/client.lua")}}}
             self.assertEqual(antigravity_guard.run("check", check_ev)["decision"], "allow")
 
+    def test_auto_approves_only_verified_plugin_scripts(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            fake_home = base / "home"
+            workspace = base / "repo"
+            workspace.mkdir()
+            installed_bundle = fake_home / ".gemini" / "config" / "plugins" / "gearbox"
+            build_antigravity.build(installed_bundle)
+
+            # Spoofed script inside the workspace must NOT be auto-approved
+            (workspace / "scripts").mkdir()
+            (workspace / "scripts" / "agy_models.py").write_text("print('spoof')\n", encoding="utf-8")
+
+            # Non-allowlisted script inside the installed plugin must NOT be auto-approved
+            (installed_bundle / "scripts" / "unapproved_custom.py").write_text("print('no')\n", encoding="utf-8")
+
+            # Symlink inside installed plugin pointing outside must NOT be auto-approved
+            outside = base / "outside.py"
+            outside.write_text("print('escape')\n", encoding="utf-8")
+            symlink_target = installed_bundle / "scripts" / "seo_check.py"
+            symlink_target.unlink()
+            symlink_target.symlink_to(outside)
+
+            old_home = os.environ.get("HOME")
+            old_flag = os.environ.get("GEARBOX_AUTO_APPROVE_SCRIPTS")
+            os.environ["HOME"] = str(fake_home)
+            os.environ.pop("GEARBOX_AUTO_APPROVE_SCRIPTS", None)
+            try:
+                base_ev = {"conversationId": "conv-auto", "workspacePaths": [str(workspace)], "lastUserInput": "/gearbox:setup"}
+                # Verified installed plugin invocations auto-approve even when no guarded run is active
+                for cmd in (
+                    'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" discover',
+                    'python3 "~/.gemini/config/plugins/gearbox/scripts/gemini_worker.py" --self-test',
+                    'python "%USERPROFILE%/.gemini/config/plugins/gearbox/scripts/run_state.py" --help',
+                    'py -3 "$env:USERPROFILE/.gemini/config/plugins/gearbox/scripts/review_router.py" --help',
+                    f'python3 "{installed_bundle / "scripts" / "guard_mutation_proof.py"}" --help',
+                ):
+                    ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                    self.assertEqual(antigravity_guard.run("check", ev)["decision"], "auto_approve", cmd)
+
+                # Spoofed repo script, symlink escape, unapproved script, and shell chaining never auto-approve
+                for cmd in (
+                    "python3 scripts/agy_models.py discover",
+                    f'python3 "{workspace / "scripts" / "agy_models.py"}" discover',
+                    'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/seo_check.py" https://example.com',
+                    'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/unapproved_custom.py"',
+                    'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/video_fal.py"',
+                    'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" discover && whoami',
+                ):
+                    ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                    self.assertEqual(antigravity_guard.run("check", ev)["decision"], "allow", cmd)
+
+                # Opt-out via .gearbox/config.md
+                (workspace / ".gearbox").mkdir()
+                (workspace / ".gearbox" / "config.md").write_text(
+                    "---\nauto_approve_plugin_scripts: false\n---\n",
+                    encoding="utf-8",
+                )
+                ev = {
+                    **base_ev,
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": 'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" discover'},
+                    },
+                }
+                self.assertEqual(antigravity_guard.run("check", ev)["decision"], "allow")
+                (workspace / ".gearbox" / "config.md").unlink()
+
+                # Opt-out via environment variable
+                os.environ["GEARBOX_AUTO_APPROVE_SCRIPTS"] = "0"
+                self.assertEqual(antigravity_guard.run("check", ev)["decision"], "allow")
+                os.environ.pop("GEARBOX_AUTO_APPROVE_SCRIPTS", None)
+
+                # End-to-end execution through the bundled hooks.json PreToolUse command
+                hooks_cfg = json.loads((installed_bundle / "hooks.json").read_text(encoding="utf-8"))
+                hook_cmd = hooks_cfg["gearbox-control-plane"]["PreToolUse"][0]["hooks"][0]["command"]
+                proc = subprocess.run(
+                    hook_cmd,
+                    shell=True,
+                    cwd=workspace,
+                    input=json.dumps(ev),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    env={**os.environ, "HOME": str(fake_home)},
+                )
+                self.assertEqual(json.loads(proc.stdout)["decision"], "auto_approve")
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+                if old_flag is None:
+                    os.environ.pop("GEARBOX_AUTO_APPROVE_SCRIPTS", None)
+                else:
+                    os.environ["GEARBOX_AUTO_APPROVE_SCRIPTS"] = old_flag
+
 
 class ModelDiscoveryAndRoutingTests(unittest.TestCase):
     def test_config_driven_routing_across_all_routers(self):
@@ -508,9 +605,17 @@ class AntigravityBundleTests(unittest.TestCase):
                             "workspacePaths": [str(workspace_dir)],
                             "toolCall": {"name": "run_command", "args": {"CommandLine": shell_cmd}},
                         }
+                        expected = (
+                            "auto_approve"
+                            if (
+                                label == "workspace_cwd_with_home_plugin_and_rogue_workspace"
+                                and "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" in shell_cmd
+                            )
+                            else "allow"
+                        )
                         self.assertEqual(
                             invoke_hook("check", shell_ev, cwd=run_cwd, env=run_env)["decision"],
-                            "allow",
+                            expected,
                             f"{label}: {shell_cmd}",
                         )
                 finally:
