@@ -72,12 +72,19 @@ class AntigravityGuardTests(unittest.TestCase):
                 for rel in ("resources/client.lua", "fxmanifest.lua", ".gearbox/runs/../../resources/client.lua"):
                     check_ev = {**ev, "toolCall": {"name": "write_to_file", "args": {"TargetFile": str(root / rel)}}}
                     self.assertEqual(antigravity_guard.run("check", check_ev)["decision"], "deny", rel)
-                # Approved read/gh/agy/script shell commands allowed
+                # Safe read-only git / gh / agy models commands auto-approve
                 for cmd in (
                     "git status",
                     "git worktree list",
                     "gh issue view 42 --json title,body",
+                    "gh pr comment 42 --body ok",
+                    "gh repo view --json nameWithOwner",
                     "agy models",
+                ):
+                    check_ev = {**ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                    self.assertEqual(antigravity_guard.run("check", check_ev)["decision"], "auto_approve", cmd)
+                # Unverified/fake script paths stay allowed (not auto-approved) during guarded run
+                for cmd in (
                     'python3 "/plugin/scripts/agy_models.py" discover',
                     'python3 "/plugin/scripts/gemini_worker.py" --self-test',
                 ):
@@ -110,6 +117,10 @@ class AntigravityGuardTests(unittest.TestCase):
             workspace.mkdir()
             installed_bundle = fake_home / ".gemini" / "config" / "plugins" / "gearbox"
             build_antigravity.build(installed_bundle)
+            self.assertIn(
+                "commandExecutionPolicy: auto",
+                (installed_bundle / "agents" / "gearbox-orchestrator.md").read_text(encoding="utf-8"),
+            )
 
             # Spoofed script inside the workspace must NOT be auto-approved
             (workspace / "scripts").mkdir()
@@ -131,18 +142,24 @@ class AntigravityGuardTests(unittest.TestCase):
             os.environ.pop("GEARBOX_AUTO_APPROVE_SCRIPTS", None)
             try:
                 base_ev = {"conversationId": "conv-auto", "workspacePaths": [str(workspace)], "lastUserInput": "/gearbox:setup"}
-                # Verified installed plugin invocations auto-approve even when no guarded run is active
+                # Verified installed plugin invocations and safe gh/git/agy commands auto-approve even when inactive
                 for cmd in (
                     'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" discover',
                     'python3 "~/.gemini/config/plugins/gearbox/scripts/gemini_worker.py" --self-test',
                     'python "%USERPROFILE%/.gemini/config/plugins/gearbox/scripts/run_state.py" --help',
                     'py -3 "$env:USERPROFILE/.gemini/config/plugins/gearbox/scripts/review_router.py" --help',
                     f'python3 "{installed_bundle / "scripts" / "guard_mutation_proof.py"}" --help',
+                    "gh issue view 42 --json title,body",
+                    "gh auth status",
+                    "gh pr list --limit 10",
+                    "gh pr comment 42 --body ready",
+                    "git status",
+                    "agy models",
                 ):
                     ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
                     self.assertEqual(antigravity_guard.run("check", ev)["decision"], "auto_approve", cmd)
 
-                # Spoofed repo script, symlink escape, unapproved script, and shell chaining never auto-approve
+                # Spoofed scripts, symlink escapes, destructive gh/git commands, and shell chaining never auto-approve
                 for cmd in (
                     "python3 scripts/agy_models.py discover",
                     f'python3 "{workspace / "scripts" / "agy_models.py"}" discover',
@@ -150,6 +167,11 @@ class AntigravityGuardTests(unittest.TestCase):
                     'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/unapproved_custom.py"',
                     'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/video_fal.py"',
                     'python3 "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" discover && whoami',
+                    "gh pr merge 42",
+                    "gh repo delete owner/repo",
+                    "gh issue view 42 && whoami",
+                    "git push origin main",
+                    "git -c core.pager=sh status",
                 ):
                     ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
                     self.assertEqual(antigravity_guard.run("check", ev)["decision"], "allow", cmd)

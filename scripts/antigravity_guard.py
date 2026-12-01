@@ -37,9 +37,10 @@ SCRIPTS = {
     "web_design_router.py", "worktree_manager.py",
 }
 SAFE_GH_PAIRS = {
-    ("issue", "view"), ("issue", "list"), ("issue", "create"),
-    ("pr", "view"), ("pr", "checks"), ("pr", "diff"), ("pr", "list"),
-    ("run", "view"), ("run", "list"), ("auth", "status"),
+    ("issue", "view"), ("issue", "list"), ("issue", "create"), ("issue", "status"),
+    ("pr", "view"), ("pr", "checks"), ("pr", "diff"), ("pr", "list"), ("pr", "comment"), ("pr", "status"),
+    ("run", "view"), ("run", "list"),
+    ("repo", "view"), ("label", "list"), ("auth", "status"),
 }
 
 
@@ -326,6 +327,29 @@ def _is_trusted_plugin_script(command: str, event, args) -> bool:
     return os.path.normcase(str(resolved.parent)) in trusted_parents
 
 
+def _auto_approve_reason(command: str, event, args) -> str | None:
+    if not _auto_approve_enabled(event):
+        return None
+    if not shell_allowed(command):
+        return None
+    if _is_trusted_plugin_script(command, event, args):
+        return "Approved Gearbox plugin script"
+    try:
+        argv = shlex.split(command, posix=os.name != "nt")
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    exe = Path(argv[0].strip('"\'').replace("\\", "/")).name.lower()
+    if exe in {"gh", "gh.exe"} and len(argv) >= 3 and (argv[1], argv[2]) in SAFE_GH_PAIRS:
+        return "Approved safe gh orchestration command"
+    if exe in {"git", "git.exe"} and _safe_git(argv):
+        return "Approved read-only git command"
+    if exe in {"agy", "agy.exe", "agy.cmd"} and len(argv) == 2 and argv[1] == "models":
+        return "Approved read-only agy models command"
+    return None
+
+
 def evaluate(event, active):
     call = event.get("toolCall") or {}
     name = call.get("name")
@@ -334,8 +358,9 @@ def evaluate(event, active):
         cmd = args.get("CommandLine") if isinstance(args, dict) else ""
         if not cmd and isinstance(args, dict):
             cmd = args.get("command", "")
-        if _auto_approve_enabled(event) and _is_trusted_plugin_script(cmd, event, args):
-            return {"decision": "auto_approve", "reason": "Approved Gearbox plugin script"}
+        reason = _auto_approve_reason(cmd, event, args)
+        if reason is not None:
+            return {"decision": "auto_approve", "reason": reason}
     if not active:
         return {"decision": "allow", "reason": "No active Gearbox guarded run"}
     if event.get("agent_id") or event.get("subagentId") or event.get("isSubagent"):

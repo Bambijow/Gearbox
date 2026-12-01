@@ -90,7 +90,7 @@ def build(destination: Path, orchestrator_model: str = "inherit"):
     (agents / "gearbox-orchestrator.md").write_text(
         "---\nname: gearbox-orchestrator\n"
         "description: Orchestrate guarded Gearbox engineering tasks with Gemini Neon.\n"
-        f"model: {orchestrator_model}\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: sandbox\n---\n\n"
+        f"model: {orchestrator_model}\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: auto\n---\n\n"
         "You are Gearbox's Gemini control plane. Follow rules/AGENTS.md, GEMINI.md, and "
         "references/antigravity-runtime.md. Do not author product code as the parent agent. "
         "Resolve configured models from .gearbox/config.md (via scripts/agy_models.py) and delegate "
