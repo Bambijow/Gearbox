@@ -149,10 +149,15 @@ READONLY_BRANCH_FLAGS = {
 SHIP_GH_PAIRS = {
     ("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "view"), ("pr", "list"),
 }
-UNSAFE_PUSH_FLAGS = {
-    "-f", "--force", "--force-with-lease", "--force-if-includes",
-    "-d", "--delete", "--mirror", "--prune",
-}
+ALLOWED_PUSH_FLAGS = {"-u", "--set-upstream"}
+UNSAFE_READONLY_GIT_FLAG_PREFIXES = (
+    "--upload-pack",
+    "--exec",
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--filters",
+)
 
 
 def _safe_git(argv: list[str]) -> bool:
@@ -162,6 +167,12 @@ def _safe_git(argv: list[str]) -> bool:
     sub = argv[offset]
     rest = argv[offset + 1:]
     if sub in {"status", "diff", "show", "log", "rev-parse", "ls-files", "ls-remote", "merge-base", "cat-file", "diff-tree", "check-ignore", "name-rev"}:
+        for tok in rest:
+            clean = tok.strip('"\'')
+            if clean.startswith(UNSAFE_READONLY_GIT_FLAG_PREFIXES):
+                return False
+            if sub in {"diff", "show", "log"} and clean.startswith("-O"):
+                return False
         return True
     if sub == "remote":
         return rest in (["-v"], ["get-url", "origin"]) or (len(rest) >= 2 and rest[0] == "get-url")
@@ -170,6 +181,23 @@ def _safe_git(argv: list[str]) -> bool:
     if sub == "worktree":
         return bool(rest) and rest[0] == "list"
     return False
+
+
+def _safe_ship_git_push(rest: list[str]) -> bool:
+    seen_flags: set[str] = set()
+    positional: list[str] = []
+    for tok in rest:
+        if not tok:
+            return False
+        if tok in ALLOWED_PUSH_FLAGS:
+            if tok in seen_flags:
+                return False
+            seen_flags.add(tok)
+            continue
+        if tok.startswith("-") or tok.startswith("+") or any(ch in tok for ch in (":", "+", "=")):
+            return False
+        positional.append(tok)
+    return 1 <= len(positional) <= 2
 
 
 def _safe_worker_command(command: str, worker_kind: str) -> str | None:
@@ -191,13 +219,7 @@ def _safe_worker_command(command: str, worker_kind: str) -> str | None:
             offset = 3 if len(argv) > 3 and argv[1] == "-C" else 1
             if len(argv) > offset and argv[offset] == "push":
                 rest = argv[offset + 1:]
-                if any(
-                    tok in UNSAFE_PUSH_FLAGS
-                    or tok.startswith("--force")
-                    or tok.startswith(":")
-                    or tok.startswith("+")
-                    for tok in rest
-                ):
+                if not _safe_ship_git_push(rest):
                     return None
                 return "Approved Gearbox shipper git push command"
     if worker_kind == "integrate" and exe in {"git", "git.exe"}:
@@ -474,6 +496,16 @@ def self_test():
         assert shell_allowed("git ls-remote origin main")
         assert not shell_allowed("git branch -D foo")
         assert not shell_allowed("git branch new-branch")
+        for unsafe_ro_git in (
+            "git ls-remote --upload-pack=evil .",
+            "git ls-remote --exec=evil .",
+            "git diff --output=/tmp/x",
+            "git diff -O /tmp/x",
+            "git show --ext-diff HEAD",
+            "git log --textconv",
+            "git cat-file --filters HEAD:README.md",
+        ):
+            assert not shell_allowed(unsafe_ro_git), unsafe_ro_git
         assert shell_allowed("gh issue view 7 --json title,body")
         assert shell_allowed("agy models")
         assert shell_allowed("python3 /plugin/scripts/gemini_worker.py --self-test")
@@ -571,6 +603,21 @@ def self_test():
             assert evaluate(event, True)["decision"] == "deny"
             event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "git push --force origin feat/issue-2"}}
             assert evaluate(event, False)["decision"] == "allow"
+            for unsafe_push in (
+                "git push",
+                "git push -fu origin feat/issue-2",
+                "git push -uf origin feat/issue-2",
+                "git push --forc origin feat/issue-2",
+                "git push --delet origin feat/issue-2",
+                "git push --mirr origin",
+                "git push --receive-pack=evil origin feat/issue-2",
+                "git push --exec=evil origin feat/issue-2",
+                "git push origin HEAD:main",
+                "git push origin :feat/issue-2",
+                "git push origin +feat/issue-2",
+            ):
+                event["toolCall"] = {"name": "run_command", "args": {"CommandLine": unsafe_push}}
+                assert evaluate(event, False)["decision"] == "allow", unsafe_push
             event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "gh pr merge 8"}}
             assert evaluate(event, False)["decision"] == "allow"
             # Read-only review/verify workers cannot mutate files even when active=False

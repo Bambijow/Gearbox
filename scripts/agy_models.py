@@ -33,6 +33,7 @@ HEADER_WORDS = {
 }
 TOKEN_PROFILES = ("low", "efficient", "strict")
 OUTPUT_STYLES = ("standard", "terse", "caveman")
+RECOGNIZED_OUTPUT_STYLES = {"standard", "normal", "terse", "lite", "concise", "caveman", "ultra"}
 TOKEN_PROFILE_PRESETS: dict[str, dict] = {
     "low": {
         "token_profile": "low",
@@ -550,11 +551,17 @@ def init_config(
         if (isinstance(model_policy, str) and model_policy.strip())
         else (str(existing_map.get("model_policy") or "").strip() or "gemini-heavy")
     )
-    effective_os = (
-        normalize_output_style(output_style)
-        if (output_style and str(output_style).strip() and output_style != "from-config")
-        else preset["output_style"]
-    )
+    if output_style and str(output_style).strip() and output_style != "from-config":
+        effective_os = normalize_output_style(output_style)
+    else:
+        raw_existing_os = existing_map.get("output_style")
+        cleaned_existing_os = raw_existing_os.strip().lower() if isinstance(raw_existing_os, str) else ""
+        if cleaned_existing_os in RECOGNIZED_OUTPUT_STYLES:
+            existing_os = normalize_output_style(cleaned_existing_os)
+            old_preset_os = TOKEN_PROFILE_PRESETS[normalize_token_profile(existing_map.get("token_profile"))]["output_style"]
+            effective_os = existing_os if existing_os != old_preset_os else preset["output_style"]
+        else:
+            effective_os = preset["output_style"]
     scalar_updates = {
         "model_policy": effective_policy,
         "token_profile": tp,
@@ -846,6 +853,11 @@ def self_test() -> None:
         assert init_cave["output_style"] == "caveman"
         assert resolve_config(root)["output_style"] == "caveman"
         assert resolve_config(root, token_profile="low")["output_style"] == "caveman"
+        # Re-running init_config without output_style preserves explicit non-default caveman
+        init_cave_rerun = init_config(root, token_profile="low", write=True)
+        assert init_cave_rerun["output_style"] == "caveman"
+        assert "output_style: caveman" in init_cave_rerun["preview"]
+        assert resolve_config(root)["output_style"] == "caveman"
 
         tricky = (
             "---\n"

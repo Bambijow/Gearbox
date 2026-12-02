@@ -233,11 +233,22 @@ class AntigravityGuardTests(unittest.TestCase):
                 self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "auto_approve", cmd)
                 self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "auto_approve", cmd)
 
-            # Mutating branch commands are denied
-            for cmd in ("git branch -D foo", "git branch new-branch"):
+            # Mutating branch commands and hardened read-only git flags are denied
+            for cmd in (
+                "git branch -D foo",
+                "git branch new-branch",
+                "git ls-remote --upload-pack=evil .",
+                "git ls-remote --exec=evil .",
+                "git diff --output=/tmp/x",
+                "git diff -O /tmp/x",
+                "git show --ext-diff HEAD",
+                "git log --textconv",
+                "git cat-file --filters HEAD:README.md",
+            ):
                 self.assertFalse(antigravity_guard.shell_allowed(cmd), cmd)
                 ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
                 self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "deny", cmd)
+                self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "allow", cmd)
 
             old_wk = os.environ.get("GEARBOX_WORKER_KIND")
             try:
@@ -245,13 +256,29 @@ class AntigravityGuardTests(unittest.TestCase):
                 os.environ["GEARBOX_WORKER_KIND"] = "ship"
                 for cmd in (
                     "git push -u origin feat/x",
+                    "git push --set-upstream origin feat/x",
+                    "git push origin feat/x",
                     "gh pr create --base main --head feat/x --title test",
                 ):
                     ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
                     self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "auto_approve", cmd)
                     self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "deny", cmd)
 
-                for cmd in ("git push --force origin feat/x", "gh pr merge 8"):
+                for cmd in (
+                    "git push --force origin feat/x",
+                    "git push -fu origin feat/x",
+                    "git push -uf origin feat/x",
+                    "git push --forc origin feat/x",
+                    "git push --delet origin feat/x",
+                    "git push --mirr origin",
+                    "git push --receive-pack=evil origin feat/x",
+                    "git push --exec=evil origin feat/x",
+                    "git push origin HEAD:main",
+                    "git push origin :feat/x",
+                    "git push origin +feat/x",
+                    "git push",
+                    "gh pr merge 8",
+                ):
                     ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
                     self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "allow", cmd)
                     self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "deny", cmd)
@@ -566,7 +593,21 @@ class WorkerEndToEndTests(unittest.TestCase):
         settings = json.loads(ship_cmd[ship_cmd.index("--settings") + 1])
         allow_rules = settings["permissions"]["allow"]
         self.assertIn("command(gh pr create*)", allow_rules)
+        self.assertNotIn("command(gh api*)", allow_rules)
         self.assertFalse(any("merge" in rule for rule in allow_rules), allow_rules)
+
+        # Tightened KIND_ALLOW_COMMANDS for review, ship, and integrate
+        self.assertNotIn("command(find *)", gemini_worker.KIND_ALLOW_COMMANDS["review"])
+        self.assertNotIn("command(git branch*)", gemini_worker.KIND_ALLOW_COMMANDS["review"])
+        for expected_rule in (
+            "command(git branch --show-current)",
+            "command(git branch -a)",
+            "command(git branch --list)",
+        ):
+            self.assertIn(expected_rule, gemini_worker.KIND_ALLOW_COMMANDS["review"])
+        self.assertNotIn("command(gh api*)", gemini_worker.KIND_ALLOW_COMMANDS["ship"])
+        self.assertIn("command(git merge --ff-only*)", gemini_worker.KIND_ALLOW_COMMANDS["integrate"])
+        self.assertNotIn("command(git merge*)", gemini_worker.KIND_ALLOW_COMMANDS["integrate"])
 
         # Non-empty denied_actions must be rejected with SystemExit
         denied_envelope = json.dumps({
@@ -579,7 +620,7 @@ class WorkerEndToEndTests(unittest.TestCase):
 
         # Fallback extraction from response when structured_output is missing (raw JSON and fenced JSON)
         review_payload = {
-            "status": "approved",
+            "status": "success",
             "summary": "looks clean",
             "findings": [],
             "verification_gaps": [],
@@ -593,6 +634,62 @@ class WorkerEndToEndTests(unittest.TestCase):
         fenced_env = json.dumps({"status": "SUCCESS", "response": fenced_text})
         _, parsed_fenced = gemini_worker.parse_response(fenced_env, "review")
         self.assertEqual(parsed_fenced, review_payload)
+
+        # Prefer final fenced JSON block over an earlier quoted example
+        quoted_example = {**review_payload, "summary": "quoted example", "status": "failed"}
+        final_answer = {**review_payload, "summary": "final verdict", "status": "success"}
+        two_blocks = (
+            "Quoted example:\n```json\n"
+            + json.dumps(quoted_example)
+            + "\n```\nActual result:\n```json\n"
+            + json.dumps(final_answer)
+            + "\n```\n"
+        )
+        self.assertEqual(
+            gemini_worker._extract_response_payload(two_blocks, gemini_worker.REQUIRED["review"], kind="review"),
+            final_answer,
+        )
+        _, parsed_two = gemini_worker.parse_response(json.dumps({"status": "SUCCESS", "response": two_blocks}), "review")
+        self.assertEqual(parsed_two, final_answer)
+
+        # Reject invalid status enum in fallback ("blocked" is disallowed for review; bogus is disallowed for all)
+        bad_review = {**review_payload, "status": "blocked"}
+        self.assertIsNone(
+            gemini_worker._extract_response_payload(
+                f"```json\n{json.dumps(bad_review)}\n```", gemini_worker.REQUIRED["review"], kind="review"
+            )
+        )
+        with self.assertRaises(SystemExit):
+            gemini_worker.parse_response(
+                json.dumps({"status": "SUCCESS", "response": f"```json\n{json.dumps(bad_review)}\n```"}),
+                "review",
+            )
+        impl_blocked = {
+            "status": "blocked",
+            "summary": "waiting on capability",
+            "integration_base_sha": None,
+            "head_sha": None,
+            "changed_files": [],
+            "verification": [],
+            "risks": [],
+            "notes": [],
+        }
+        self.assertEqual(
+            gemini_worker._extract_response_payload(
+                f"```json\n{json.dumps(impl_blocked)}\n```",
+                gemini_worker.REQUIRED["implementation"],
+                kind="implementation",
+            ),
+            impl_blocked,
+        )
+        impl_bogus = {**impl_blocked, "status": "invalid"}
+        self.assertIsNone(
+            gemini_worker._extract_response_payload(
+                f"```json\n{json.dumps(impl_bogus)}\n```",
+                gemini_worker.REQUIRED["implementation"],
+                kind="implementation",
+            )
+        )
 
 
 class AutopilotAgyRunnerTests(unittest.TestCase):
@@ -1139,7 +1236,7 @@ class OutputStyleTests(unittest.TestCase):
                 "standard",
             )
 
-            # Explicit caveman persists and survives profile switching
+            # Explicit caveman persists and survives profile switching and init_config re-runs without --output-style
             cave_first = agy_models.init_config(root, token_profile="low", output_style="caveman", write=True)
             cave_second = agy_models.init_config(root, token_profile="low", output_style="caveman", write=True)
             self.assertEqual(cave_first["output_style"], "caveman")
@@ -1150,6 +1247,14 @@ class OutputStyleTests(unittest.TestCase):
                 agy_models.resolve_config(root, token_profile="efficient")["output_style"],
                 "caveman",
             )
+            # Re-running init_config without output_style preserves saved explicit caveman across profiles
+            rerun_low = agy_models.init_config(root, token_profile="low", write=True)
+            self.assertEqual(rerun_low["output_style"], "caveman")
+            self.assertIn("output_style: caveman", rerun_low["preview"])
+            rerun_eff = agy_models.init_config(root, token_profile="efficient", write=True)
+            self.assertEqual(rerun_eff["output_style"], "caveman")
+            self.assertIn("output_style: caveman", rerun_eff["preview"])
+            self.assertEqual(agy_models.resolve_config(root)["output_style"], "caveman")
 
     def test_setup_skill_and_cli_caveman_contract(self):
         setup_skill = (ROOT / "skills" / "setup" / "SKILL.md").read_text(encoding="utf-8")
@@ -1214,6 +1319,22 @@ class OutputStyleTests(unittest.TestCase):
         self.assertEqual(low_std_manifest["token_profile"], "low")
         self.assertEqual(low_std_manifest["output_style"], "standard")
         self.assertNotIn("Style:", low_std_pkt)
+
+        # Near-cap packet drops optional style directive cleanly instead of raising SystemExit
+        near_cap = low_std_manifest["bytes"] + 16
+        tight_low_pkt, tight_low_manifest = context_compiler.compile_packet(
+            descriptor, max_bytes=near_cap, token_profile="low"
+        )
+        self.assertLessEqual(tight_low_manifest["bytes"], near_cap)
+        self.assertNotIn(context_compiler.OUTPUT_STYLE_DIRECTIVES["terse"], tight_low_pkt)
+        self.assertTrue(tight_low_manifest["compression"].get("style_directive_omitted"))
+
+        tight_cave_pkt, tight_cave_manifest = context_compiler.compile_packet(
+            descriptor, max_bytes=near_cap, token_profile="low", output_style="caveman"
+        )
+        self.assertLessEqual(tight_cave_manifest["bytes"], near_cap)
+        self.assertNotIn(context_compiler.OUTPUT_STYLE_DIRECTIVES["caveman"], tight_cave_pkt)
+        self.assertTrue(tight_cave_manifest["compression"].get("style_directive_omitted"))
 
     def test_run_state_output_style_persistence_and_legacy_normalize(self):
         with tempfile.TemporaryDirectory() as td:

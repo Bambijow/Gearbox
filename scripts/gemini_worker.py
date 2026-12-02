@@ -39,8 +39,9 @@ KIND_ALLOW_COMMANDS = {
     "review": [
         "command(git status*)", "command(git diff*)", "command(git log*)",
         "command(git show*)", "command(git rev-parse*)", "command(git ls-files*)",
-        "command(git branch*)", "command(rg *)", "command(ls *)", "command(cat *)",
-        "command(head *)", "command(tail *)", "command(wc *)", "command(find *)",
+        "command(git branch --show-current)", "command(git branch -a)", "command(git branch --list)",
+        "command(rg *)", "command(ls *)", "command(cat *)",
+        "command(head *)", "command(tail *)", "command(wc *)",
     ],
     "verify": [
         "command(git status*)", "command(git diff*)", "command(git rev-parse*)",
@@ -51,14 +52,14 @@ KIND_ALLOW_COMMANDS = {
     ],
     "integrate": [
         "command(git status*)", "command(git rev-parse*)", "command(git diff*)",
-        "command(git log*)", "command(git branch*)", "command(git merge*)",
+        "command(git log*)", "command(git branch*)", "command(git merge --ff-only*)",
         "command(git cherry-pick*)",
     ],
     "ship": [
         "command(git status*)", "command(git rev-parse*)", "command(git branch*)",
         "command(git remote*)", "command(git push*)", "command(gh pr create*)",
         "command(gh pr edit*)", "command(gh pr comment*)", "command(gh pr view*)",
-        "command(gh pr list*)", "command(gh api*)",
+        "command(gh pr list*)",
     ],
     "implementation": [
         "command(git status*)", "command(git diff*)", "command(git log*)",
@@ -128,12 +129,17 @@ def command(bin_name, prompt, model, schema, mode, effort=None, sandbox=True, ki
     return cmd
 
 
-def _extract_response_payload(text: str, required: set[str]) -> dict | None:
+def _allowed_statuses(kind: str | None) -> set[str]:
+    return {"success", "failed"} if kind == "review" else {"success", "blocked", "failed"}
+
+
+def _extract_response_payload(text: str, required: set[str], kind: str | None = None) -> dict | None:
     if not isinstance(text, str) or not text.strip():
         return None
+    allowed_statuses = _allowed_statuses(kind)
     candidates: list[str] = []
-    for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL):
-        candidates.append(match.group(1))
+    fenced = [match.group(1) for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)]
+    candidates.extend(reversed(fenced))
     stripped = text.strip()
     if stripped.startswith("{") and stripped.endswith("}"):
         candidates.append(stripped)
@@ -146,7 +152,7 @@ def _extract_response_payload(text: str, required: set[str]) -> dict | None:
             obj = json.loads(raw_candidate)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and required <= obj.keys():
+        if isinstance(obj, dict) and required <= obj.keys() and obj.get("status") in allowed_statuses:
             return obj
     return None
 
@@ -173,13 +179,16 @@ def parse_response(raw, kind, stderr=""):
         fail("Antigravity headless mode auto-denied tool(s): " + ", ".join(labels) + hint)
     payload = envelope.get("structured_output")
     required = REQUIRED[kind]
-    if not isinstance(payload, dict) or not required <= payload.keys():
-        fallback = _extract_response_payload(envelope.get("response", ""), required)
+    allowed_statuses = _allowed_statuses(kind)
+    if not isinstance(payload, dict) or not required <= payload.keys() or payload.get("status") not in allowed_statuses:
+        fallback = _extract_response_payload(envelope.get("response", ""), required, kind=kind)
         if fallback is not None:
             return envelope, fallback
         missing = sorted(required - (set(payload.keys()) if isinstance(payload, dict) else set()))
         snippet = (envelope.get("response") or "").strip()[:200]
         extra = f" | missing={','.join(missing)}"
+        if isinstance(payload, dict) and not missing and payload.get("status") not in allowed_statuses:
+            extra += f" | invalid_status={payload.get('status')!r}"
         if snippet:
             extra += f" | response={snippet!r}"
         if stderr.strip():
@@ -264,12 +273,33 @@ def self_test():
     assert "--settings" in ship_cmd and "--dangerously-skip-permissions" not in ship_cmd
     ship_settings = json.loads(ship_cmd[ship_cmd.index("--settings") + 1])
     assert "command(gh pr create*)" in ship_settings["permissions"]["allow"]
+    assert "command(gh api*)" not in ship_settings["permissions"]["allow"]
     assert not any("merge" in rule for rule in ship_settings["permissions"]["allow"])
+    assert "command(git merge --ff-only*)" in KIND_ALLOW_COMMANDS["integrate"]
+    assert "command(git merge*)" not in KIND_ALLOW_COMMANDS["integrate"]
+    assert "command(find *)" not in KIND_ALLOW_COMMANDS["review"]
+    assert "command(git branch*)" not in KIND_ALLOW_COMMANDS["review"]
+    assert "command(git branch --show-current)" in KIND_ALLOW_COMMANDS["review"]
+    assert "command(git branch -a)" in KIND_ALLOW_COMMANDS["review"]
+    assert "command(git branch --list)" in KIND_ALLOW_COMMANDS["review"]
     assert parse_porcelain(" M [core]/ui/src/App.svelte\n?? [core]/ui/new.ts") == ["[core]/ui/src/App.svelte", "[core]/ui/new.ts"]
     assert outside_ownership(["[core]/ui/src/App.svelte"], ["[core]/ui/**"]) == []
     payload = {k: [] for k in REQUIRED["review"]}
+    payload["status"] = "success"
+    payload["summary"] = "ok"
     assert parse_response(json.dumps({"status":"SUCCESS","structured_output":payload}), "review")[1] == payload
     assert parse_response(json.dumps({"status":"SUCCESS","response":json.dumps(payload)}), "review")[1] == payload
+    first_block = {**payload, "summary": "quoted example"}
+    second_block = {**payload, "summary": "final answer"}
+    multi_fenced = f"Example:\n```json\n{json.dumps(first_block)}\n```\nFinal:\n```json\n{json.dumps(second_block)}\n```"
+    assert parse_response(json.dumps({"status":"SUCCESS","response":multi_fenced}), "review")[1] == second_block
+    bad_status_payload = {**payload, "status": "bogus"}
+    try:
+        parse_response(json.dumps({"status":"SUCCESS","response":f"```json\n{json.dumps(bad_status_payload)}\n```"}), "review")
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("Accepted invalid status enum in fallback")
     try:
         parse_response(json.dumps({"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}), "review")
     except SystemExit:

@@ -147,10 +147,13 @@ def compile_packet(
     effective_max=default_cap if max_bytes is None else max_bytes
     required=validate_packet(data,effective_max)
     values={key:_section_lines(data,key,tp) for _title,key in SECTIONS}
+    style_directive_added=None
+    style_directive_omitted=False
     if effective_style in OUTPUT_STYLE_DIRECTIVES:
         directive=OUTPUT_STYLE_DIRECTIVES[effective_style]
         if directive not in values["output_contract"]:
             values["output_contract"].append(directive)
+            style_directive_added=directive
     omitted={}
     low_caps={"pointers":6,"dependencies":4}
     for key,policy in COMPRESSIBLE.items():
@@ -173,17 +176,26 @@ def compile_packet(
                 packet=_render(values,omitted)
                 break
         if not changed:
+            if style_directive_added is not None and style_directive_added in values["output_contract"]:
+                values["output_contract"].remove(style_directive_added)
+                style_directive_added=None
+                style_directive_omitted=True
+                packet=_render(values,omitted)
+                continue
             hard_bytes=len(_render({k:v for k,v in values.items() if k not in COMPRESSIBLE},{}).encode("utf-8"))
             raise SystemExit(f"context packet exceeds budget after safe compression: {len(packet.encode('utf-8'))}>{effective_max}; non-compressible bytes={hard_bytes}")
 
     b=packet.encode("utf-8")
     digest=hashlib.sha256(b).hexdigest()
+    compression={"omitted":omitted,"compressed":bool(omitted) or style_directive_omitted}
+    if style_directive_omitted:
+        compression["style_directive_omitted"]=True
     manifest={
         "schema_version":2,"sha256":digest,"bytes":len(b),"max_bytes":effective_max,
         "token_profile":tp,"output_style":effective_style,
         "sections":[title for title,key in SECTIONS if values.get(key) or omitted.get(key)],
         "pointer_count":len(values.get("pointers",[])),
-        "compression":{"omitted":omitted,"compressed":bool(omitted)},
+        "compression":compression,
         "hard_keys":sorted(required),"packet_kind":data.get("packet_kind","implementation"),
     }
     return packet,manifest
@@ -216,6 +228,14 @@ def self_test():
     assert low_std_manifest["output_style"]=="standard" and "Style:" not in low_std_packet
     eff_packet,eff_manifest=compile_packet({**data,"token_profile":"low"},token_profile="efficient")
     assert eff_manifest["token_profile"]=="efficient" and eff_manifest["output_style"]=="standard" and eff_manifest["max_bytes"]==12288 and "- F5" in eff_packet
+    # Near-cap packet drops optional style directive instead of failing hard
+    tight_data={k:v for k,v in data.items() if k not in ("pointers","dependencies")}
+    tight_std_pkt,tight_std_manifest=compile_packet(tight_data,token_profile="low-token",output_style="standard")
+    tight_cap=tight_std_manifest["bytes"]+10
+    tight_low_pkt,tight_low_manifest=compile_packet(tight_data,max_bytes=tight_cap,token_profile="low-token")
+    assert tight_low_manifest["bytes"]<=tight_cap
+    assert OUTPUT_STYLE_DIRECTIVES["terse"] not in tight_low_pkt
+    assert tight_low_manifest["compression"].get("style_directive_omitted") is True
     try:
         compile_packet({**data,"task":"y"*1000},100)
         raise AssertionError("hard overflow should fail")
