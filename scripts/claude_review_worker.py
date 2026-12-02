@@ -41,13 +41,24 @@ def git(repo, *args):
     return result.stdout.strip()
 
 
+def load_claude_schema(schema: Path) -> str:
+    try:
+        data = json.loads(schema.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(f"Invalid schema {schema}: {exc}")
+    if not isinstance(data, dict):
+        fail(f"Schema {schema} must be a JSON object")
+    data.pop("$schema", None)
+    return json.dumps(data, separators=(",", ":"))
+
+
 def build_command(binary, prompt, model, schema):
     if not model:
         fail("Explicit Claude model required")
     return [binary, "-p", prompt, "--model", model,
             "--no-session-persistence", "--output-format", "json",
             "--permission-mode", "plan", "--tools", "Read,Glob,Grep",
-            "--max-turns", "8", "--json-schema", schema.read_text(encoding="utf-8")]
+            "--max-turns", "8", "--json-schema", load_claude_schema(schema)]
 
 
 def parse(raw, role="review"):
@@ -98,9 +109,16 @@ def _record_usage(run_dir: Path, dispatch_id: str, role: str, model: str, task_k
 
 
 def self_test():
-    command = build_command("claude", "Review code", "sonnet", SCHEMAS["review"])
-    assert "--permission-mode" in command and "plan" in command
-    assert "--no-session-persistence" in command and "--tools" in command
+    for role, schema_path in SCHEMAS.items():
+        command = build_command("claude", "Review code", "sonnet", schema_path)
+        assert "--permission-mode" in command and "plan" in command
+        assert "--no-session-persistence" in command and "--tools" in command
+        schema_arg = command[command.index("--json-schema") + 1]
+        assert "\n" not in schema_arg and "\r" not in schema_arg
+        parsed = json.loads(schema_arg)
+        assert "$schema" not in parsed
+        assert parsed.get("type") == "object"
+        assert "required" in parsed and set(parsed["required"]) == REQUIRED_BY_ROLE[role]
     payload = {k: [] for k in REQUIRED_BY_ROLE["review"]}
     assert parse(json.dumps({"structured_output": payload}), "review")[1] == payload
     dir_payload = {k: [] for k in REQUIRED_BY_ROLE["director"]}

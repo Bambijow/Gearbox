@@ -446,6 +446,9 @@ class WorkerEndToEndTests(unittest.TestCase):
                 f"#!{sys.executable}\n"
                 "import json, sys\n"
                 "assert '--permission-mode' in sys.argv and 'plan' in sys.argv\n"
+                "schema_arg = sys.argv[sys.argv.index('--json-schema') + 1]\n"
+                "schema_obj = json.loads(schema_arg)\n"
+                "assert isinstance(schema_obj, dict) and '$schema' not in schema_obj\n"
                 "out = {\n"
                 "  'is_error': False, 'total_cost_usd': 0.05, 'usage': {'input_tokens': 300, 'output_tokens': 90},\n"
                 "  'structured_output': {\n"
@@ -477,6 +480,23 @@ class WorkerEndToEndTests(unittest.TestCase):
             usage = json.loads((run_dir / "usage.json").read_text(encoding="utf-8"))
             self.assertEqual(usage["items"][0]["provider"], "claude")
             self.assertEqual(usage["items"][0]["reported_cost_usd"], 0.05)
+
+    def test_claude_worker_build_command_strips_json_schema_draft_and_compacts(self):
+        for role, schema_path in claude_review_worker.SCHEMAS.items():
+            raw = json.loads(schema_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw.get("$schema"), "https://json-schema.org/draft/2020-12/schema", role)
+            cmd = claude_review_worker.build_command("claude", "Review code", "claude-sonnet-4-6", schema_path)
+            schema_arg = cmd[cmd.index("--json-schema") + 1]
+            self.assertNotIn("\n", schema_arg, role)
+            self.assertNotIn("\r", schema_arg, role)
+            self.assertNotIn("$schema", schema_arg, role)
+            parsed = json.loads(schema_arg)
+            self.assertNotIn("$schema", parsed, role)
+            self.assertEqual(parsed["type"], raw["type"], role)
+            self.assertEqual(parsed["properties"], raw["properties"], role)
+            self.assertEqual(parsed["required"], raw["required"], role)
+            self.assertEqual(parsed["additionalProperties"], raw["additionalProperties"], role)
+            self.assertEqual(schema_arg, json.dumps(parsed, separators=(",", ":")), role)
 
 
 class AutopilotAgyRunnerTests(unittest.TestCase):
