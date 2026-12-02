@@ -169,8 +169,10 @@ def _safe_git(argv: list[str]) -> bool:
     if sub in {"status", "diff", "show", "log", "rev-parse", "ls-files", "ls-remote", "merge-base", "cat-file", "diff-tree", "check-ignore", "name-rev"}:
         for tok in rest:
             clean = tok.strip('"\'')
-            if clean.startswith(UNSAFE_READONLY_GIT_FLAG_PREFIXES):
-                return False
+            if clean.startswith("--") and len(clean) >= 3:
+                flag = clean.split("=", 1)[0]
+                if any(flag.startswith(bad) or bad.startswith(flag) for bad in UNSAFE_READONLY_GIT_FLAG_PREFIXES):
+                    return False
             if sub in {"diff", "show", "log"} and clean.startswith("-O"):
                 return False
         return True
@@ -498,8 +500,11 @@ def self_test():
         assert not shell_allowed("git branch new-branch")
         for unsafe_ro_git in (
             "git ls-remote --upload-pack=evil .",
+            "git ls-remote --up=evil .",
             "git ls-remote --exec=evil .",
+            "git ls-remote --ex=evil .",
             "git diff --output=/tmp/x",
+            "git log --outp=/tmp/x",
             "git diff -O /tmp/x",
             "git show --ext-diff HEAD",
             "git log --textconv",

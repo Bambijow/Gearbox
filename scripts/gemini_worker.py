@@ -52,11 +52,13 @@ KIND_ALLOW_COMMANDS = {
     ],
     "integrate": [
         "command(git status*)", "command(git rev-parse*)", "command(git diff*)",
-        "command(git log*)", "command(git branch*)", "command(git merge --ff-only*)",
-        "command(git cherry-pick*)",
+        "command(git log*)",
+        "command(git branch --show-current)", "command(git branch -a)", "command(git branch --list)",
+        "command(git merge --ff-only*)", "command(git cherry-pick*)",
     ],
     "ship": [
-        "command(git status*)", "command(git rev-parse*)", "command(git branch*)",
+        "command(git status*)", "command(git rev-parse*)",
+        "command(git branch --show-current)", "command(git branch -a)", "command(git branch --list)",
         "command(git remote*)", "command(git push*)", "command(gh pr create*)",
         "command(gh pr edit*)", "command(gh pr comment*)", "command(gh pr view*)",
         "command(gh pr list*)",
@@ -278,10 +280,11 @@ def self_test():
     assert "command(git merge --ff-only*)" in KIND_ALLOW_COMMANDS["integrate"]
     assert "command(git merge*)" not in KIND_ALLOW_COMMANDS["integrate"]
     assert "command(find *)" not in KIND_ALLOW_COMMANDS["review"]
-    assert "command(git branch*)" not in KIND_ALLOW_COMMANDS["review"]
-    assert "command(git branch --show-current)" in KIND_ALLOW_COMMANDS["review"]
-    assert "command(git branch -a)" in KIND_ALLOW_COMMANDS["review"]
-    assert "command(git branch --list)" in KIND_ALLOW_COMMANDS["review"]
+    for branch_kind in ("review", "integrate", "ship"):
+        assert "command(git branch*)" not in KIND_ALLOW_COMMANDS[branch_kind], branch_kind
+        assert "command(git branch --show-current)" in KIND_ALLOW_COMMANDS[branch_kind], branch_kind
+        assert "command(git branch -a)" in KIND_ALLOW_COMMANDS[branch_kind], branch_kind
+        assert "command(git branch --list)" in KIND_ALLOW_COMMANDS[branch_kind], branch_kind
     assert parse_porcelain(" M [core]/ui/src/App.svelte\n?? [core]/ui/new.ts") == ["[core]/ui/src/App.svelte", "[core]/ui/new.ts"]
     assert outside_ownership(["[core]/ui/src/App.svelte"], ["[core]/ui/**"]) == []
     payload = {k: [] for k in REQUIRED["review"]}

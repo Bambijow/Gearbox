@@ -238,14 +238,18 @@ class AntigravityGuardTests(unittest.TestCase):
                 "git branch -D foo",
                 "git branch new-branch",
                 "git ls-remote --upload-pack=evil .",
+                "git ls-remote --up=evil .",
                 "git ls-remote --exec=evil .",
+                "git ls-remote --ex=evil .",
                 "git diff --output=/tmp/x",
+                "git log --outp=/tmp/x",
                 "git diff -O /tmp/x",
                 "git show --ext-diff HEAD",
                 "git log --textconv",
                 "git cat-file --filters HEAD:README.md",
             ):
                 self.assertFalse(antigravity_guard.shell_allowed(cmd), cmd)
+                self.assertFalse(antigravity_guard._safe_git(shlex.split(cmd)), cmd)
                 ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
                 self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "deny", cmd)
                 self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "allow", cmd)
@@ -598,13 +602,14 @@ class WorkerEndToEndTests(unittest.TestCase):
 
         # Tightened KIND_ALLOW_COMMANDS for review, ship, and integrate
         self.assertNotIn("command(find *)", gemini_worker.KIND_ALLOW_COMMANDS["review"])
-        self.assertNotIn("command(git branch*)", gemini_worker.KIND_ALLOW_COMMANDS["review"])
-        for expected_rule in (
-            "command(git branch --show-current)",
-            "command(git branch -a)",
-            "command(git branch --list)",
-        ):
-            self.assertIn(expected_rule, gemini_worker.KIND_ALLOW_COMMANDS["review"])
+        for branch_kind in ("review", "ship", "integrate"):
+            self.assertNotIn("command(git branch*)", gemini_worker.KIND_ALLOW_COMMANDS[branch_kind], branch_kind)
+            for expected_rule in (
+                "command(git branch --show-current)",
+                "command(git branch -a)",
+                "command(git branch --list)",
+            ):
+                self.assertIn(expected_rule, gemini_worker.KIND_ALLOW_COMMANDS[branch_kind], branch_kind)
         self.assertNotIn("command(gh api*)", gemini_worker.KIND_ALLOW_COMMANDS["ship"])
         self.assertIn("command(git merge --ff-only*)", gemini_worker.KIND_ALLOW_COMMANDS["integrate"])
         self.assertNotIn("command(git merge*)", gemini_worker.KIND_ALLOW_COMMANDS["integrate"])
