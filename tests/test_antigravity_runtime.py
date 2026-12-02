@@ -221,6 +221,65 @@ class AntigravityGuardTests(unittest.TestCase):
                 else:
                     os.environ["GEARBOX_AUTO_APPROVE_SCRIPTS"] = old_flag
 
+    def test_readonly_git_branch_ls_remote_and_worker_kind_guard_rules(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_ev = {"conversationId": "conv-wk", "workspacePaths": [str(root)]}
+
+            # Read-only branch / ls-remote commands are allowed and auto-approved
+            for cmd in ("git branch -a", "git branch --list", "git ls-remote origin main"):
+                self.assertTrue(antigravity_guard.shell_allowed(cmd), cmd)
+                ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "auto_approve", cmd)
+                self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "auto_approve", cmd)
+
+            # Mutating branch commands are denied
+            for cmd in ("git branch -D foo", "git branch new-branch"):
+                self.assertFalse(antigravity_guard.shell_allowed(cmd), cmd)
+                ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "deny", cmd)
+
+            old_wk = os.environ.get("GEARBOX_WORKER_KIND")
+            try:
+                # Shipper worker: safe push and gh pr create auto-approve only when active=False
+                os.environ["GEARBOX_WORKER_KIND"] = "ship"
+                for cmd in (
+                    "git push -u origin feat/x",
+                    "gh pr create --base main --head feat/x --title test",
+                ):
+                    ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                    self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "auto_approve", cmd)
+                    self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "deny", cmd)
+
+                for cmd in ("git push --force origin feat/x", "gh pr merge 8"):
+                    ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                    self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "allow", cmd)
+                    self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "deny", cmd)
+
+                # Integrator worker: fast-forward merge and cherry-pick auto-approve when active=False
+                os.environ["GEARBOX_WORKER_KIND"] = "integrate"
+                for cmd in ("git merge --ff-only abc", "git cherry-pick abc"):
+                    ev = {**base_ev, "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+                    self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "auto_approve", cmd)
+                    self.assertEqual(antigravity_guard.evaluate(ev, True)["decision"], "deny", cmd)
+
+                # Read-only review / verify workers deny file mutations even when active=False
+                for kind in ("review", "verify"):
+                    os.environ["GEARBOX_WORKER_KIND"] = kind
+                    ev = {
+                        **base_ev,
+                        "toolCall": {
+                            "name": "write_to_file",
+                            "args": {"TargetFile": str(root / "src" / "app.py")},
+                        },
+                    }
+                    self.assertEqual(antigravity_guard.evaluate(ev, False)["decision"], "deny", kind)
+            finally:
+                if old_wk is None:
+                    os.environ.pop("GEARBOX_WORKER_KIND", None)
+                else:
+                    os.environ["GEARBOX_WORKER_KIND"] = old_wk
+
 
 class ModelDiscoveryAndRoutingTests(unittest.TestCase):
     def test_config_driven_routing_across_all_routers(self):
@@ -497,6 +556,43 @@ class WorkerEndToEndTests(unittest.TestCase):
             self.assertEqual(parsed["required"], raw["required"], role)
             self.assertEqual(parsed["additionalProperties"], raw["additionalProperties"], role)
             self.assertEqual(schema_arg, json.dumps(parsed, separators=(",", ":")), role)
+
+    def test_gemini_worker_ship_settings_and_parse_response_fallbacks(self):
+        ship_cmd = gemini_worker.command(
+            "agy", "ship changes", "gemini-4-neon-medium", Path("/tmp/schema.json"), "auto", kind="ship"
+        )
+        self.assertIn("--settings", ship_cmd)
+        self.assertNotIn("--dangerously-skip-permissions", ship_cmd)
+        settings = json.loads(ship_cmd[ship_cmd.index("--settings") + 1])
+        allow_rules = settings["permissions"]["allow"]
+        self.assertIn("command(gh pr create*)", allow_rules)
+        self.assertFalse(any("merge" in rule for rule in allow_rules), allow_rules)
+
+        # Non-empty denied_actions must be rejected with SystemExit
+        denied_envelope = json.dumps({
+            "status": "SUCCESS",
+            "response": "",
+            "denied_actions": [{"action": "command", "display_name": "Bash"}],
+        })
+        with self.assertRaises(SystemExit):
+            gemini_worker.parse_response(denied_envelope, "review")
+
+        # Fallback extraction from response when structured_output is missing (raw JSON and fenced JSON)
+        review_payload = {
+            "status": "approved",
+            "summary": "looks clean",
+            "findings": [],
+            "verification_gaps": [],
+            "residual_risks": [],
+        }
+        raw_env = json.dumps({"status": "SUCCESS", "response": json.dumps(review_payload)})
+        _, parsed_raw = gemini_worker.parse_response(raw_env, "review")
+        self.assertEqual(parsed_raw, review_payload)
+
+        fenced_text = "Review complete:\n```json\n" + json.dumps(review_payload, indent=2) + "\n```\n"
+        fenced_env = json.dumps({"status": "SUCCESS", "response": fenced_text})
+        _, parsed_fenced = gemini_worker.parse_response(fenced_env, "review")
+        self.assertEqual(parsed_fenced, review_payload)
 
 
 class AutopilotAgyRunnerTests(unittest.TestCase):
@@ -1015,6 +1111,135 @@ class LowTokenModeTests(unittest.TestCase):
             self.assertEqual(fused[0]["provider"], "gemini")
             self.assertEqual(fused[0]["model"], "neon-med-custom")
             self.assertEqual(fused[0]["effort"], "medium")
+
+
+class OutputStyleTests(unittest.TestCase):
+    def test_normalize_output_style_and_init_config_persistence_across_profiles(self):
+        self.assertEqual(agy_models.normalize_output_style(None), "standard")
+        self.assertEqual(agy_models.normalize_output_style(""), "standard")
+        self.assertEqual(agy_models.normalize_output_style("standard"), "standard")
+        self.assertEqual(agy_models.normalize_output_style("unknown"), "standard")
+        for val in ("terse", "lite", "concise", "CONCISE"):
+            self.assertEqual(agy_models.normalize_output_style(val), "terse", val)
+        for val in ("caveman", "ultra", "ULTRA"):
+            self.assertEqual(agy_models.normalize_output_style(val), "caveman", val)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # token_profile="low" defaults output_style to "terse" and is surgically idempotent
+            first = agy_models.init_config(root, token_profile="low", write=True)
+            second = agy_models.init_config(root, token_profile="low", write=True)
+            self.assertEqual(first["output_style"], "terse")
+            self.assertIn("output_style: terse", first["preview"])
+            self.assertEqual(first["preview"], second["preview"])
+            self.assertEqual(agy_models.resolve_config(root)["output_style"], "terse")
+            # Default terse transitions back to standard when switching to efficient
+            self.assertEqual(
+                agy_models.resolve_config(root, token_profile="efficient")["output_style"],
+                "standard",
+            )
+
+            # Explicit caveman persists and survives profile switching
+            cave_first = agy_models.init_config(root, token_profile="low", output_style="caveman", write=True)
+            cave_second = agy_models.init_config(root, token_profile="low", output_style="caveman", write=True)
+            self.assertEqual(cave_first["output_style"], "caveman")
+            self.assertIn("output_style: caveman", cave_first["preview"])
+            self.assertEqual(cave_first["preview"], cave_second["preview"])
+            self.assertEqual(agy_models.resolve_config(root)["output_style"], "caveman")
+            self.assertEqual(
+                agy_models.resolve_config(root, token_profile="efficient")["output_style"],
+                "caveman",
+            )
+
+    def test_setup_skill_and_cli_caveman_contract(self):
+        setup_skill = (ROOT / "skills" / "setup" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("--output-style standard|terse|caveman", setup_skill)
+        self.assertIn("--caveman", setup_skill)
+        self.assertIn("output_style: standard", setup_skill)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts" / "agy_models.py"),
+                    "init-config",
+                    "--cwd",
+                    str(root),
+                    "--low-token",
+                    "--caveman",
+                    "--write",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            out = json.loads(proc.stdout)
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["token_profile"], "low")
+            self.assertEqual(out["output_style"], "caveman")
+            self.assertIn("output_style: caveman", (root / ".gearbox" / "config.md").read_text(encoding="utf-8"))
+
+    def test_context_compiler_output_style_directives(self):
+        descriptor = {
+            "role": "worker",
+            "outcome": "bounded change",
+            "spec_slice": ["S1"],
+            "task": "implement x",
+            "required_capabilities": [],
+            "ownership": ["src/x.py"],
+            "verify": ["pytest"],
+            "output_contract": "diff and evidence",
+        }
+
+        base_pkt, base_manifest = context_compiler.compile_packet(descriptor)
+        std_pkt, std_manifest = context_compiler.compile_packet(descriptor, output_style="standard")
+        self.assertEqual(std_manifest["output_style"], "standard")
+        self.assertEqual(std_pkt, base_pkt)
+        self.assertEqual(std_manifest["bytes"], base_manifest["bytes"])
+        self.assertNotIn("Style:", std_pkt)
+
+        low_pkt, low_manifest = context_compiler.compile_packet(descriptor, token_profile="low-token")
+        self.assertEqual(low_manifest["token_profile"], "low")
+        self.assertEqual(low_manifest["output_style"], "terse")
+        self.assertIn(context_compiler.OUTPUT_STYLE_DIRECTIVES["terse"], low_pkt)
+
+        cave_pkt, cave_manifest = context_compiler.compile_packet(descriptor, output_style="caveman")
+        self.assertEqual(cave_manifest["output_style"], "caveman")
+        self.assertIn(context_compiler.OUTPUT_STYLE_DIRECTIVES["caveman"], cave_pkt)
+
+        low_std_pkt, low_std_manifest = context_compiler.compile_packet(
+            descriptor, token_profile="low", output_style="standard"
+        )
+        self.assertEqual(low_std_manifest["token_profile"], "low")
+        self.assertEqual(low_std_manifest["output_style"], "standard")
+        self.assertNotIn("Style:", low_std_pkt)
+
+    def test_run_state_output_style_persistence_and_legacy_normalize(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            agy_models.init_config(repo, token_profile="low", write=True)
+
+            # Persists output_style from repo config ("terse" under low-token)
+            state_cfg = run_state.init(repo / ".gearbox" / "runs" / "issue-1", "issue-1")
+            self.assertEqual(state_cfg["output_style"], "terse")
+            disk_cfg = run_state.load(run_state.state_path(repo / ".gearbox" / "runs" / "issue-1"))
+            self.assertEqual(disk_cfg["output_style"], "terse")
+
+            # Explicit output_style="caveman" override persists to state.json
+            state_cave = run_state.init(
+                repo / ".gearbox" / "runs" / "issue-2", "issue-2", output_style="caveman"
+            )
+            self.assertEqual(state_cave["output_style"], "caveman")
+            disk_cave = run_state.load(run_state.state_path(repo / ".gearbox" / "runs" / "issue-2"))
+            self.assertEqual(disk_cave["output_style"], "caveman")
+
+            # Legacy state without output_style normalizes to "standard"
+            legacy, changed = run_state.normalize({"schema_version": 8, "run_id": "legacy-run"})
+            self.assertTrue(changed)
+            self.assertEqual(legacy["output_style"], "standard")
 
 
 if __name__ == "__main__":
