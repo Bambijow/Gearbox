@@ -75,6 +75,10 @@ def _lines(value)->list[str]:
     return [str(value)]
 
 DEFAULT_MAX_BYTES={"low":6144,"efficient":12288,"strict":16384}
+OUTPUT_STYLE_DIRECTIVES={
+    "terse":"Style: terse telegraphic prose in summary/notes/findings (file:line - cause -> fix); never compress code, diffs, specs, PR text, or critical-risk rationale.",
+    "caveman":"Style: caveman (drop articles/filler; short fragments like 'Redis dead. OOM. Fix applied.') in summary/notes/findings only; never compress code, diffs, specs, PR text, or critical-risk rationale.",
+}
 
 def _normalize_token_profile(value:str|None)->str:
     if not value:
@@ -112,10 +116,12 @@ def compile_packet(
     max_bytes:int|None=None,
     *,
     token_profile:str|None=None,
+    output_style:str|None=None,
     cwd:Path|None=None,
     config_path:Path|None=None,
 )->tuple[str,dict]:
-    cfg=agy_models.resolve_config(cwd,config_path) if (cwd is not None or config_path is not None) else None
+    tp_override=token_profile if (token_profile is not None and str(token_profile).strip() and token_profile!="from-config") else (data.get("token_profile") if isinstance(data,dict) and data.get("token_profile") and data.get("token_profile")!="from-config" else None)
+    cfg=agy_models.resolve_config(cwd,config_path,token_profile=tp_override) if (cwd is not None or config_path is not None) else None
     if token_profile is not None and str(token_profile).strip() and token_profile!="from-config":
         tp=_normalize_token_profile(token_profile)
         default_cap=DEFAULT_MAX_BYTES[tp]
@@ -129,9 +135,22 @@ def compile_packet(
         tp="efficient"
         default_cap=DEFAULT_MAX_BYTES["efficient"]
 
+    if output_style is not None and str(output_style).strip() and output_style!="from-config":
+        effective_style=agy_models.normalize_output_style(output_style)
+    elif isinstance(data,dict) and data.get("output_style") and str(data.get("output_style")).strip() and data.get("output_style")!="from-config":
+        effective_style=agy_models.normalize_output_style(data.get("output_style"))
+    elif cfg is not None:
+        effective_style=agy_models.normalize_output_style(cfg.get("output_style"))
+    else:
+        effective_style=agy_models.normalize_output_style("terse" if tp=="low" else "standard")
+
     effective_max=default_cap if max_bytes is None else max_bytes
     required=validate_packet(data,effective_max)
     values={key:_section_lines(data,key,tp) for _title,key in SECTIONS}
+    if effective_style in OUTPUT_STYLE_DIRECTIVES:
+        directive=OUTPUT_STYLE_DIRECTIVES[effective_style]
+        if directive not in values["output_contract"]:
+            values["output_contract"].append(directive)
     omitted={}
     low_caps={"pointers":6,"dependencies":4}
     for key,policy in COMPRESSIBLE.items():
@@ -161,7 +180,7 @@ def compile_packet(
     digest=hashlib.sha256(b).hexdigest()
     manifest={
         "schema_version":2,"sha256":digest,"bytes":len(b),"max_bytes":effective_max,
-        "token_profile":tp,
+        "token_profile":tp,"output_style":effective_style,
         "sections":[title for title,key in SECTIONS if values.get(key) or omitted.get(key)],
         "pointer_count":len(values.get("pointers",[])),
         "compression":{"omitted":omitted,"compressed":bool(omitted)},
@@ -184,11 +203,19 @@ def self_test():
     assert "OWNERSHIP\n- src/x.ts" in packet and "VERIFY\n- pytest x" in packet
     assert manifest["compression"]["compressed"] is True and manifest["bytes"]<=1200
     assert manifest["token_profile"]=="efficient"
+    assert manifest["output_style"]=="standard" and "Style:" not in packet
+    std_packet,std_manifest=compile_packet(data,1200,output_style="standard")
+    assert std_packet==packet and std_manifest["sha256"]==manifest["sha256"]
     low_packet,low_manifest=compile_packet(data,token_profile="low-token")
     assert low_manifest["token_profile"]=="low" and low_manifest["max_bytes"]==6144
+    assert low_manifest["output_style"]=="terse" and OUTPUT_STYLE_DIRECTIVES["terse"] in low_packet
     assert low_manifest["pointer_count"]==6 and "- F4" not in low_packet and "- F3" in low_packet
+    cave_packet,cave_manifest=compile_packet(data,token_profile="low-token",output_style="caveman")
+    assert cave_manifest["output_style"]=="caveman" and OUTPUT_STYLE_DIRECTIVES["caveman"] in cave_packet
+    low_std_packet,low_std_manifest=compile_packet(data,token_profile="low-token",output_style="standard")
+    assert low_std_manifest["output_style"]=="standard" and "Style:" not in low_std_packet
     eff_packet,eff_manifest=compile_packet({**data,"token_profile":"low"},token_profile="efficient")
-    assert eff_manifest["token_profile"]=="efficient" and eff_manifest["max_bytes"]==12288 and "- F5" in eff_packet
+    assert eff_manifest["token_profile"]=="efficient" and eff_manifest["output_style"]=="standard" and eff_manifest["max_bytes"]==12288 and "- F5" in eff_packet
     try:
         compile_packet({**data,"task":"y"*1000},100)
         raise AssertionError("hard overflow should fail")
@@ -199,12 +226,13 @@ def self_test():
 
 def main():
     ap=argparse.ArgumentParser(description="Compile a bounded, hashable worker context packet with safe low-priority compression.")
-    ap.add_argument("--self-test",action="store_true");ap.add_argument("--input");ap.add_argument("--output");ap.add_argument("--manifest");ap.add_argument("--max-bytes",type=int,default=None);ap.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"],default=None);ap.add_argument("--low-token",action="store_true");ap.add_argument("--cwd",type=Path);ap.add_argument("--config",type=Path)
+    ap.add_argument("--self-test",action="store_true");ap.add_argument("--input");ap.add_argument("--output");ap.add_argument("--manifest");ap.add_argument("--max-bytes",type=int,default=None);ap.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"],default=None);ap.add_argument("--low-token",action="store_true");ap.add_argument("--output-style",choices=["standard","terse","caveman","from-config"],default=None);ap.add_argument("--caveman",action="store_true");ap.add_argument("--cwd",type=Path);ap.add_argument("--config",type=Path)
     args=ap.parse_args()
     if args.self_test:self_test();return 0
     if not args.input:ap.error("--input is required")
     tp_arg="low" if args.low_token else args.token_profile
-    data=json.loads(Path(args.input).read_text(encoding="utf-8"));packet,manifest=compile_packet(data,args.max_bytes,token_profile=tp_arg,cwd=args.cwd,config_path=args.config)
+    os_arg="caveman" if args.caveman else args.output_style
+    data=json.loads(Path(args.input).read_text(encoding="utf-8"));packet,manifest=compile_packet(data,args.max_bytes,token_profile=tp_arg,output_style=os_arg,cwd=args.cwd,config_path=args.config)
     if args.output:
         Path(args.output).parent.mkdir(parents=True,exist_ok=True);Path(args.output).write_text(packet,encoding="utf-8")
     if args.manifest:

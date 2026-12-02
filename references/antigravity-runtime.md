@@ -25,7 +25,8 @@ Persist the exact returned IDs into `.gearbox/config.md`:
   ```bash
   python3 "$HOME/.gemini/config/plugins/gearbox/scripts/agy_models.py" init-config --cwd . --low-token --write
   ```
-  This sets `quality_profile: dev`, `max_parallel_workers: 1`, `max_cycles: 2`, `context_max_bytes: 6144`, `ponytail: material-only`, `learning_policy: off`, `web_comp_policy: skip`, and tighter dispatch/escalation budgets while preserving Carbon + Claude Opus on critical architecture and critical-risk reviews.
+  This sets `output_style: terse`, `quality_profile: dev`, `max_parallel_workers: 1`, `max_cycles: 2`, `context_max_bytes: 6144`, `ponytail: material-only`, `learning_policy: off`, `web_comp_policy: skip`, and tighter dispatch/escalation budgets while preserving Carbon + Claude Opus on critical architecture and critical-risk reviews.
+- `output_style: standard | terse | caveman`: controls prose verbosity in summaries, notes, and findings (`standard` default for `efficient`/`strict`, `terse` default for `low`, or opt-in `--output-style caveman` / `--caveman` via `/gearbox:setup` or `agy_models.py init-config`). Never compresses code, diffs, specs, PR text, or critical-risk rationale.
 
 ## 2. Routing Commands
 

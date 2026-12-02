@@ -106,6 +106,8 @@ def normalize(d):
         d["cache"]={"hits":0,"misses":0,"items":[]}; changed=True
     if "token_profile" not in d:
         d["token_profile"]="efficient"; changed=True
+    if "output_style" not in d:
+        d["output_style"]="standard"; changed=True
     d.setdefault("budgets",{})
     for k,v in DEFAULT_BUDGETS.items():
         if k not in d["budgets"]:
@@ -132,7 +134,7 @@ def _locate_config(run, cwd=None, config_path=None) -> Path | None:
                 return anc / "config.md"
     return None
 
-def init(run, run_id, *, cwd=None, config_path=None, token_profile=None):
+def init(run, run_id, *, cwd=None, config_path=None, token_profile=None, output_style=None):
     p=state_path(run)
     if p.exists():
         d=load(p); d,changed=normalize(d)
@@ -141,24 +143,29 @@ def init(run, run_id, *, cwd=None, config_path=None, token_profile=None):
         return d
     found_cfg = _locate_config(run, cwd=cwd, config_path=config_path)
     explicit_tp = token_profile if (token_profile and token_profile != "from-config") else None
-    if found_cfg is not None or explicit_tp is not None:
+    explicit_os = output_style if (output_style and output_style != "from-config") else None
+    if found_cfg is not None or explicit_tp is not None or explicit_os is not None:
         sentinel = found_cfg if found_cfg is not None else (Path(run).absolute() / "__no_gearbox_config__.md")
         cfg = agy_models.resolve_config(
             cwd=Path(cwd) if (cwd and found_cfg is not None) else None,
             config_path=sentinel,
             token_profile=explicit_tp,
+            output_style=explicit_os,
         )
         effective_tp = cfg["token_profile"]
+        effective_os = cfg["output_style"]
         budgets = {**DEFAULT_BUDGETS, **cfg["budgets"]}
         quality_profile = cfg["quality_profile"]
     else:
         effective_tp = "efficient"
+        effective_os = "standard"
         budgets = DEFAULT_BUDGETS.copy()
         quality_profile = "standard"
     d={
         "schema_version":SCHEMA_VERSION,
         "run_id":run_id,
         "token_profile":effective_tp,
+        "output_style":effective_os,
         "status":"ACTIVE",
         "phase":"INTAKE",
         "cycle":0,
@@ -337,6 +344,7 @@ def self_test():
         plan=root/"dag.yaml"
         plan.write_text("tasks: [A]\n",encoding="utf-8")
         d=init(run,"test")
+        assert d["output_style"]=="standard"
         assert d["plan_approval"]["required"] is True
         assert d["human_input"]["status"]=="UNSET"
         assert d["quality"]["profile"]=="standard" and d["quality"]["gate_results"]=={}
@@ -371,16 +379,22 @@ def self_test():
         (repo/".gearbox"/"config.md").write_text("---\ntoken_profile: low\n---\n",encoding="utf-8")
         d_low=init(repo/".gearbox"/"runs"/"issue-9","issue-9")
         assert d_low["token_profile"]=="low"
+        assert d_low["output_style"]=="terse"
         assert d_low["quality"]["profile"]=="dev"
         assert d_low["budgets"]["max_cycles"]==2 and d_low["budgets"]["max_worker_dispatches"]==6
         assert d_low["budgets"]["max_model_escalations"]==1
+        d_cave=init(repo/".gearbox"/"runs"/"issue-10","issue-10",output_style="caveman")
+        assert d_cave["token_profile"]=="low" and d_cave["output_style"]=="caveman"
+        legacy={"schema_version":8,"run_id":"legacy"}
+        legacy,changed=normalize(legacy)
+        assert changed and legacy["output_style"]=="standard"
     print("PASS: run-state plan approval self-test")
     return 0
 
 def main():
     ap=argparse.ArgumentParser()
     sp=ap.add_subparsers(dest="cmd",required=True)
-    a=sp.add_parser("init"); a.add_argument("--run-dir",required=True); a.add_argument("--run-id",required=True); a.add_argument("--cwd",type=Path); a.add_argument("--config",type=Path); a.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"]); a.add_argument("--low-token",action="store_true")
+    a=sp.add_parser("init"); a.add_argument("--run-dir",required=True); a.add_argument("--run-id",required=True); a.add_argument("--cwd",type=Path); a.add_argument("--config",type=Path); a.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"]); a.add_argument("--low-token",action="store_true"); a.add_argument("--output-style",choices=["standard","terse","caveman","from-config"],default=None); a.add_argument("--caveman",action="store_true")
     a=sp.add_parser("show"); a.add_argument("--run-dir",required=True)
     a=sp.add_parser("transition"); a.add_argument("--run-dir",required=True); a.add_argument("--phase",required=True); a.add_argument("--status"); a.add_argument("--cycle",type=int)
     a=sp.add_parser("set"); a.add_argument("--run-dir",required=True); a.add_argument("--key",required=True); a.add_argument("--json",required=True)
@@ -406,7 +420,8 @@ def main():
     p=state_path(run)
     if args.cmd=="init":
         tp_arg="low" if args.low_token else args.token_profile
-        d=init(run,args.run_id,cwd=args.cwd,config_path=args.config,token_profile=tp_arg)
+        os_arg="caveman" if args.caveman else args.output_style
+        d=init(run,args.run_id,cwd=args.cwd,config_path=args.config,token_profile=tp_arg,output_style=os_arg)
         print(json.dumps(d,indent=2))
         return 0
     if not p.exists():

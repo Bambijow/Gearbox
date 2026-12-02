@@ -32,9 +32,11 @@ HEADER_WORDS = {
     "slug", "tier", "default", "description", "context", "alias",
 }
 TOKEN_PROFILES = ("low", "efficient", "strict")
+OUTPUT_STYLES = ("standard", "terse", "caveman")
 TOKEN_PROFILE_PRESETS: dict[str, dict] = {
     "low": {
         "token_profile": "low",
+        "output_style": "terse",
         "quality_profile": "dev",
         "max_parallel_workers": 1,
         "max_cycles": 2,
@@ -53,6 +55,7 @@ TOKEN_PROFILE_PRESETS: dict[str, dict] = {
     },
     "efficient": {
         "token_profile": "efficient",
+        "output_style": "standard",
         "quality_profile": "standard",
         "max_parallel_workers": 3,
         "max_cycles": 3,
@@ -71,6 +74,7 @@ TOKEN_PROFILE_PRESETS: dict[str, dict] = {
     },
     "strict": {
         "token_profile": "strict",
+        "output_style": "standard",
         "quality_profile": "release",
         "max_parallel_workers": 3,
         "max_cycles": 3,
@@ -101,6 +105,17 @@ def normalize_token_profile(value: str | None) -> str:
     return "efficient"
 
 
+def normalize_output_style(value: str | None) -> str:
+    if not value:
+        return "standard"
+    norm = str(value).strip().lower()
+    if norm in {"terse", "lite", "concise"}:
+        return "terse"
+    if norm in {"caveman", "ultra"}:
+        return "caveman"
+    return "standard"
+
+
 def derive_deep_model(standard: str) -> str:
     for suffix in EFFORT_SUFFIXES:
         if standard.endswith(suffix):
@@ -113,6 +128,7 @@ YAML_INDICATOR_STARTS = ('[', '{', '-', '*', '&', '!', '@', '`', "'", '"', '?', 
 MANAGED_SCALAR_KEYS = (
     "model_policy",
     "token_profile",
+    "output_style",
     "quality_profile",
     "max_parallel_workers",
     "max_cycles",
@@ -290,6 +306,7 @@ def resolve_config(
     cwd: Path | None = None,
     config_path: Path | None = None,
     token_profile: str | None = None,
+    output_style: str | None = None,
 ) -> dict:
     cfg_file = config_path or ((cwd or Path.cwd()) / ".gearbox" / "config.md")
     raw: dict = {}
@@ -351,11 +368,26 @@ def resolve_config(
                 continue
             budgets[bkey] = bval
 
+    explicit_os = output_style if (output_style and str(output_style).strip() and output_style != "from-config") else None
+    if explicit_os is not None:
+        effective_os = normalize_output_style(explicit_os)
+    else:
+        raw_os = raw.get("output_style")
+        if isinstance(raw_os, str) and raw_os.strip():
+            norm_os = normalize_output_style(raw_os)
+            if switching_profile and norm_os == file_preset["output_style"]:
+                effective_os = preset["output_style"]
+            else:
+                effective_os = norm_os
+        else:
+            effective_os = preset["output_style"]
+
     orchestrator_model = str(raw.get("orchestrator_model") or "").strip() or gemini_models["standard"]
     return {
         "source": source,
         "model_policy": str(raw.get("model_policy") or "gemini-heavy").strip() or "gemini-heavy",
         "token_profile": tp,
+        "output_style": effective_os,
         "quality_profile": _str_field("quality_profile"),
         "max_parallel_workers": _int_field("max_parallel_workers"),
         "max_cycles": max_cycles,
@@ -495,6 +527,7 @@ def init_config(
     *,
     token_profile: str = "efficient",
     model_policy: str | None = None,
+    output_style: str | None = None,
     write: bool = False,
 ) -> dict:
     root = Path(cwd).resolve()
@@ -517,9 +550,15 @@ def init_config(
         if (isinstance(model_policy, str) and model_policy.strip())
         else (str(existing_map.get("model_policy") or "").strip() or "gemini-heavy")
     )
+    effective_os = (
+        normalize_output_style(output_style)
+        if (output_style and str(output_style).strip() and output_style != "from-config")
+        else preset["output_style"]
+    )
     scalar_updates = {
         "model_policy": effective_policy,
         "token_profile": tp,
+        "output_style": effective_os,
         "quality_profile": preset["quality_profile"],
         "max_parallel_workers": preset["max_parallel_workers"],
         "max_cycles": preset["max_cycles"],
@@ -569,6 +608,7 @@ def init_config(
     return {
         "ok": True,
         "token_profile": tp,
+        "output_style": effective_os,
         "model_policy": effective_policy,
         "config_path": str(cfg_file),
         "written": bool(write),
@@ -749,6 +789,7 @@ def self_test() -> None:
         assert cfg["orchestrator_model"] == "my-neon-med"
         assert cfg["autopilot_runner"] == "agy"
         assert cfg["token_profile"] == "efficient"
+        assert cfg["output_style"] == "standard"
         assert cfg["quality_profile"] == "standard"
 
         assert normalize_token_profile("low-token") == "low"
@@ -756,20 +797,37 @@ def self_test() -> None:
         assert normalize_token_profile("strict") == "strict"
         assert normalize_token_profile(None) == "efficient"
 
+        assert normalize_output_style(None) == "standard"
+        assert normalize_output_style("") == "standard"
+        assert normalize_output_style("normal") == "standard"
+        assert normalize_output_style("standard") == "standard"
+        assert normalize_output_style("terse") == "terse"
+        assert normalize_output_style("lite") == "terse"
+        assert normalize_output_style("CONCISE") == "terse"
+        assert normalize_output_style("caveman") == "caveman"
+        assert normalize_output_style("ultra") == "caveman"
+        assert normalize_output_style("unknown") == "standard"
+
         low_override = resolve_config(root, token_profile="low-token")
         assert low_override["token_profile"] == "low"
+        assert low_override["output_style"] == "terse"
         assert low_override["quality_profile"] == "dev"
         assert low_override["context_max_bytes"] == 6144
         assert low_override["budgets"]["max_worker_dispatches"] == 6
 
+        cave_override = resolve_config(root, token_profile="low-token", output_style="caveman")
+        assert cave_override["output_style"] == "caveman"
+
         init_out = init_config(root, token_profile="low-token", write=True)
         assert init_out["ok"] is True and init_out["written"] is True
         assert init_out["token_profile"] == "low"
+        assert init_out["output_style"] == "terse"
         assert (cfg_dir / ".gitignore").is_file()
         gi = (cfg_dir / ".gitignore").read_text(encoding="utf-8")
         assert "runs/" in gi and "diagnostics/" in gi
         cfg_low = resolve_config(root)
         assert cfg_low["token_profile"] == "low"
+        assert cfg_low["output_style"] == "terse"
         assert cfg_low["quality_profile"] == "dev"
         assert cfg_low["max_parallel_workers"] == 1
         assert cfg_low["max_cycles"] == 2
@@ -778,8 +836,16 @@ def self_test() -> None:
         assert cfg_low["web_comp_policy"] == "skip"
         assert cfg_low["gemini_models"]["standard"] == "my-neon-med"
         assert cfg_low["budgets"]["max_model_escalations"] == 1
+        # Switching back to efficient transitions default terse -> standard
+        assert resolve_config(root, token_profile="efficient")["output_style"] == "standard"
         init_out_2 = init_config(root, token_profile="low-token", write=True)
         assert init_out_2["preview"] == init_out["preview"]
+
+        # Explicit caveman is persisted and preserved across profile switches
+        init_cave = init_config(root, token_profile="efficient", output_style="caveman", write=True)
+        assert init_cave["output_style"] == "caveman"
+        assert resolve_config(root)["output_style"] == "caveman"
+        assert resolve_config(root, token_profile="low")["output_style"] == "caveman"
 
         tricky = (
             "---\n"
@@ -802,9 +868,10 @@ def self_test() -> None:
         assert parsed_tricky["specs_dir"] == "[core]/specs"
         assert parsed_tricky["empty_key"] is None
         assert parsed_tricky["test_commands"] == ['pytest -k "auth: login"']
-        r1 = init_config(root, token_profile="low", write=True)
-        r2 = init_config(root, token_profile="low", write=True)
+        r1 = init_config(root, token_profile="low", output_style="caveman", write=True)
+        r2 = init_config(root, token_profile="low", output_style="caveman", write=True)
         assert r1["preview"] == r2["preview"]
+        assert "output_style: caveman" in r2["preview"]
         assert "verification_catalog:\n  checks:\n    - id: unit\n      command: pytest" in r2["preview"]
         assert "# header --- with dashes" in r2["preview"]
         assert "Body --- still here." in r2["preview"]
@@ -823,10 +890,14 @@ def main() -> int:
     res.add_argument("--config", type=Path)
     res.add_argument("--low-token", action="store_true", help="Resolve with low-token profile preset.")
     res.add_argument("--token-profile", choices=["low", "low-token", "efficient", "strict", "from-config"])
+    res.add_argument("--output-style", choices=["standard", "terse", "caveman", "from-config"], default=None)
+    res.add_argument("--caveman", action="store_true", help="Shorthand for --output-style caveman.")
     initp = sub.add_parser("init-config")
     initp.add_argument("--cwd", type=Path, default=Path("."))
     initp.add_argument("--low-token", action="store_true", help="Initialize or update .gearbox/config.md with low-token mode.")
     initp.add_argument("--token-profile", choices=["low", "low-token", "efficient", "strict"], default="efficient")
+    initp.add_argument("--output-style", choices=["standard", "terse", "caveman", "from-config"], default=None)
+    initp.add_argument("--caveman", action="store_true", help="Shorthand for --output-style caveman.")
     initp.add_argument("--model-policy", help="Optional model_policy to set or preserve.")
     initp.add_argument("--write", action="store_true", help="Write .gearbox/config.md and .gearbox/.gitignore.")
     args = ap.parse_args()
@@ -840,12 +911,14 @@ def main() -> int:
         return 0 if out["ok"] else 7
     if args.cmd == "resolve":
         tp = "low" if args.low_token else args.token_profile
-        out = resolve_config(args.cwd, args.config, token_profile=tp)
+        os_arg = "caveman" if args.caveman else args.output_style
+        out = resolve_config(args.cwd, args.config, token_profile=tp, output_style=os_arg)
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "init-config":
         tp = "low" if args.low_token else args.token_profile
-        out = init_config(args.cwd, token_profile=tp, model_policy=args.model_policy, write=args.write)
+        os_arg = "caveman" if args.caveman else args.output_style
+        out = init_config(args.cwd, token_profile=tp, model_policy=args.model_policy, output_style=os_arg, write=args.write)
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
     ap.error("subcommand required: discover | resolve | init-config (or --self-test)")

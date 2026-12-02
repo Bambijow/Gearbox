@@ -156,6 +156,7 @@ For lower-quota subscriptions (such as Claude Pro or Google AI Pro), Gearbox sup
 
 When `token_profile: low` (or `low-token`) is active and not explicitly overridden:
 
+- `output_style: terse` (telegraphic prose; override with `--output-style caveman` or `standard`)
 - `quality_profile: dev`
 - `max_parallel_workers: 1`
 - `max_cycles: 2`
@@ -178,4 +179,21 @@ Low-token mode cuts redundant spend, never safety gates:
 - **Critical architecture (`risk=critical` or `complexity=high`)** still routes primary design to Gemini Carbon (`frontier`) with a mandatory independent Claude Opus (`deep`) adversarial review, and still blocks (`BLOCKED`) if Claude is unavailable.
 - **`risk=critical` reviews** keep Claude Opus (`deep`) or Gemini Carbon (`frontier` under `gemini-only`).
 - **Control-plane isolation, plan approval, `SPEC_BLOCKED`, owned-path checks, 3D live capability gates, and `verifier`** remain strictly enforced.
+
+## Output styles (output_style: standard | terse | caveman)
+
+Control verbosity of status summaries, worker notes, and review findings independently of `token_profile`:
+
+- `standard`: normal concise prose (default for `efficient` and `strict`; adds **0 extra bytes** to compiled worker packets).
+- `terse`: telegraphic pro bullets (`file:line - cause -> fix`; default for `token_profile: low`).
+- `caveman`: literal caveman fragments dropping articles and filler (e.g., `"Redis dead. OOM. Fix applied."`; opt-in via `/gearbox:setup --caveman`, `--output-style caveman`, or `agy_models.py init-config --caveman`).
+
+### Safety exclusions
+
+NEVER apply `terse` or `caveman` compression to:
+
+- source code, patches, or diffs;
+- commit messages or PR descriptions;
+- durable specifications, ADRs, or solution notes;
+- `risk=critical` or security decisions and their rationale.
 

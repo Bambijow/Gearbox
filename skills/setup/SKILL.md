@@ -1,7 +1,7 @@
 ---
 name: setup
 description: "Configure Gearbox for the current repository: paths, validation, solution memory, model/effort routing, risk gates, execution budgets, Gemini/Ponytail availability, and resumable run state."
-argument-hint: "[--low-token] [optional setup preferences]"
+argument-hint: "[--low-token] [--output-style standard|terse|caveman] [--caveman] [optional setup preferences]"
 ---
 # Configure Gearbox for this repository
 
@@ -19,7 +19,7 @@ Read `references/capability-routing.md`; for REA setup use `references/rea-integ
 
 ## Model preflight
 
-If the user has not stated a preference, ask once for worker policy (`auto`, `hybrid` recommended, `claude-heavy`, `gemini-heavy`, `gemini-only`, or `custom`) and quota profile (`efficient` default, `low` / `--low-token` for lower-quota subscriptions like Claude Pro / AI Pro, or `strict`). When `low` / `--low-token` is chosen, `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" init-config --cwd . --low-token --write` applies the low-token preset to `.gearbox/config.md`. Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" discover` when `agy` exists to resolve real Hydrogen/Neon/Carbon IDs (never silently fall back to defaults). On Antigravity, Neon orchestrates; never author product code. Read `references/control-plane.md`.
+If the user has not stated a preference, ask once for worker policy (`auto`, `hybrid` recommended, `claude-heavy`, `gemini-heavy`, `gemini-only`, or `custom`), quota profile (`efficient` default, `low` / `--low-token` for lower-quota subscriptions, or `strict`), and output style (`standard` normal prose, `terse` telegraphic recommended for `low`, or `caveman` ultra-compressed fragments). Apply with `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" init-config --cwd . [--low-token] [--output-style <style>|--caveman] --write`. Run `agy_models.py discover` when `agy` exists to resolve real Hydrogen/Neon/Carbon IDs (never silently fall back to defaults). On Antigravity, Neon orchestrates; never author product code. Read `references/control-plane.md`.
 
 ## Config
 
@@ -36,6 +36,7 @@ max_parallel_workers: 3
 max_cycles: 3
 learning_policy: conditional
 token_profile: efficient
+output_style: standard
 quality_profile: standard
 result_cache_policy: read-only
 execution_mode: delegated-control-plane
@@ -102,4 +103,4 @@ Ensure `.gearbox/.gitignore` ignores `runs/` and `diagnostics/`. Create/regenera
 
 ## Control-plane enforcement
 
-Gearbox ships `hooks/hooks.json` plus `scripts/orchestrator_guard.py`. Do not copy this hook into project settings. When the plugin is enabled, the plugin hook activates automatically for orchestrated front doors. Ensure `.gearbox/.gitignore` ignores `runs/` and `diagnostics/`; the guard itself stores its per-session marker in the system temp directory, not in the repository.
+Gearbox ships `hooks/hooks.json` plus `scripts/orchestrator_guard.py`. Do not copy this hook into project settings; it activates automatically for orchestrated front doors when the plugin is enabled. The guard stores its per-session marker in the system temp directory, not in the repository.
