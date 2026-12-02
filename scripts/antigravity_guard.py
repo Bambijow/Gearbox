@@ -142,21 +142,74 @@ def edit_allowed(event, args) -> tuple[bool, str]:
     return False, f"Delegate product edits to a worker: {resolved}"
 
 
+READONLY_BRANCH_FLAGS = {
+    "--show-current", "-a", "--all", "-r", "--remotes", "-l", "--list",
+    "-v", "-vv", "--merged", "--no-merged", "--contains",
+}
+SHIP_GH_PAIRS = {
+    ("pr", "create"), ("pr", "edit"), ("pr", "comment"), ("pr", "view"), ("pr", "list"),
+}
+UNSAFE_PUSH_FLAGS = {
+    "-f", "--force", "--force-with-lease", "--force-if-includes",
+    "-d", "--delete", "--mirror", "--prune",
+}
+
+
 def _safe_git(argv: list[str]) -> bool:
     offset = 3 if len(argv) > 3 and argv[1] == "-C" else 1
     if len(argv) <= offset:
         return False
     sub = argv[offset]
     rest = argv[offset + 1:]
-    if sub in {"status", "diff", "show", "log", "rev-parse", "ls-files", "merge-base", "cat-file", "diff-tree", "check-ignore", "name-rev"}:
+    if sub in {"status", "diff", "show", "log", "rev-parse", "ls-files", "ls-remote", "merge-base", "cat-file", "diff-tree", "check-ignore", "name-rev"}:
         return True
     if sub == "remote":
         return rest in (["-v"], ["get-url", "origin"]) or (len(rest) >= 2 and rest[0] == "get-url")
     if sub == "branch":
-        return rest == ["--show-current"]
+        return bool(rest) and all(tok in READONLY_BRANCH_FLAGS for tok in rest)
     if sub == "worktree":
         return bool(rest) and rest[0] == "list"
     return False
+
+
+def _safe_worker_command(command: str, worker_kind: str) -> str | None:
+    if not isinstance(command, str) or not command.strip():
+        return None
+    if any(c in command for c in ("\n", "\r", ";", "|", "&", "^", "<", ">", chr(96))) or "$(" in command:
+        return None
+    try:
+        argv = shlex.split(command, posix=os.name != "nt")
+    except ValueError:
+        return None
+    if not argv:
+        return None
+    exe = Path(argv[0].strip('"\'').replace("\\", "/")).name.lower()
+    if worker_kind == "ship":
+        if exe in {"gh", "gh.exe"} and len(argv) >= 3 and (argv[1], argv[2]) in SHIP_GH_PAIRS:
+            return "Approved Gearbox shipper gh PR command"
+        if exe in {"git", "git.exe"}:
+            offset = 3 if len(argv) > 3 and argv[1] == "-C" else 1
+            if len(argv) > offset and argv[offset] == "push":
+                rest = argv[offset + 1:]
+                if any(
+                    tok in UNSAFE_PUSH_FLAGS
+                    or tok.startswith("--force")
+                    or tok.startswith(":")
+                    or tok.startswith("+")
+                    for tok in rest
+                ):
+                    return None
+                return "Approved Gearbox shipper git push command"
+    if worker_kind == "integrate" and exe in {"git", "git.exe"}:
+        offset = 3 if len(argv) > 3 and argv[1] == "-C" else 1
+        if len(argv) > offset:
+            sub = argv[offset]
+            rest = argv[offset + 1:]
+            if sub == "merge" and "--ff-only" in rest and len(rest) >= 2:
+                return "Approved Gearbox integrator fast-forward merge"
+            if sub == "cherry-pick" and bool(rest):
+                return "Approved Gearbox integrator cherry-pick"
+    return None
 
 
 def _python_script_arg(argv: list[str]) -> str | None:
@@ -327,9 +380,15 @@ def _is_trusted_plugin_script(command: str, event, args) -> bool:
     return os.path.normcase(str(resolved.parent)) in trusted_parents
 
 
-def _auto_approve_reason(command: str, event, args) -> str | None:
+def _auto_approve_reason(command: str, event, args, active: bool = False) -> str | None:
     if not _auto_approve_enabled(event):
         return None
+    if not active:
+        worker_kind = (os.environ.get("GEARBOX_WORKER_KIND") or "").strip().lower()
+        if worker_kind in {"ship", "integrate"}:
+            worker_reason = _safe_worker_command(command, worker_kind)
+            if worker_reason is not None:
+                return worker_reason
     if not shell_allowed(command):
         return None
     if _is_trusted_plugin_script(command, event, args):
@@ -358,10 +417,13 @@ def evaluate(event, active):
         cmd = args.get("CommandLine") if isinstance(args, dict) else ""
         if not cmd and isinstance(args, dict):
             cmd = args.get("command", "")
-        reason = _auto_approve_reason(cmd, event, args)
+        reason = _auto_approve_reason(cmd, event, args, active=active)
         if reason is not None:
             return {"decision": "auto_approve", "reason": reason}
     if not active:
+        worker_kind = (os.environ.get("GEARBOX_WORKER_KIND") or "").strip().lower()
+        if worker_kind in {"review", "verify"} and name in MUTATIONS:
+            return {"decision": "deny", "reason": f"Read-only Gearbox {worker_kind} worker cannot mutate files"}
         return {"decision": "allow", "reason": "No active Gearbox guarded run"}
     if event.get("agent_id") or event.get("subagentId") or event.get("isSubagent"):
         return {"decision": "allow", "reason": "Subagent execution is outside main control-plane write ban"}
@@ -407,6 +469,11 @@ def self_test():
         assert front_door({"lastUserInput": "issue 7"}) is None
         assert shell_allowed("git status")
         assert shell_allowed("git worktree list")
+        assert shell_allowed("git branch -a")
+        assert shell_allowed("git branch --list")
+        assert shell_allowed("git ls-remote origin main")
+        assert not shell_allowed("git branch -D foo")
+        assert not shell_allowed("git branch new-branch")
         assert shell_allowed("gh issue view 7 --json title,body")
         assert shell_allowed("agy models")
         assert shell_allowed("python3 /plugin/scripts/gemini_worker.py --self-test")
@@ -492,6 +559,29 @@ def self_test():
         assert evaluate(sub_event, True)["decision"] == "allow"
         event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "rm -rf src"}}
         assert evaluate(event, True)["decision"] == "deny"
+        # Delegated shipper worker auto-approval (only when active=False; never force-push or merge)
+        old_wk = os.environ.get("GEARBOX_WORKER_KIND")
+        os.environ["GEARBOX_WORKER_KIND"] = "ship"
+        try:
+            event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "git push -u origin feat/issue-2"}}
+            assert evaluate(event, False)["decision"] == "auto_approve"
+            assert evaluate(event, True)["decision"] == "deny"
+            event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "gh pr create --base main --head feat/issue-2 --title test"}}
+            assert evaluate(event, False)["decision"] == "auto_approve"
+            assert evaluate(event, True)["decision"] == "deny"
+            event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "git push --force origin feat/issue-2"}}
+            assert evaluate(event, False)["decision"] == "allow"
+            event["toolCall"] = {"name": "run_command", "args": {"CommandLine": "gh pr merge 8"}}
+            assert evaluate(event, False)["decision"] == "allow"
+            # Read-only review/verify workers cannot mutate files even when active=False
+            os.environ["GEARBOX_WORKER_KIND"] = "review"
+            event["toolCall"] = {"name": "write_to_file", "args": {"TargetFile": str(root / "src/x.lua")}}
+            assert evaluate(event, False)["decision"] == "deny"
+        finally:
+            if old_wk is None:
+                os.environ.pop("GEARBOX_WORKER_KIND", None)
+            else:
+                os.environ["GEARBOX_WORKER_KIND"] = old_wk
     print("PASS: antigravity guard self-test")
 
 

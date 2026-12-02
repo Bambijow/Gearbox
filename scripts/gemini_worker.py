@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,6 +35,44 @@ REQUIRED = {
 READONLY_KINDS = {"review", "verify"}
 OWNED_REQUIRED_KINDS = {"implementation", "simplify"}
 EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
+KIND_ALLOW_COMMANDS = {
+    "review": [
+        "command(git status*)", "command(git diff*)", "command(git log*)",
+        "command(git show*)", "command(git rev-parse*)", "command(git ls-files*)",
+        "command(git branch*)", "command(rg *)", "command(ls *)", "command(cat *)",
+        "command(head *)", "command(tail *)", "command(wc *)", "command(find *)",
+    ],
+    "verify": [
+        "command(git status*)", "command(git diff*)", "command(git rev-parse*)",
+        "command(pnpm *)", "command(npm *)", "command(npx *)", "command(node *)",
+        "command(python3 *)", "command(pytest *)", "command(cargo *)", "command(go *)",
+        "command(docker compose *)", "command(docker ps*)", "command(make *)",
+        "command(uv *)", "command(vitest *)",
+    ],
+    "integrate": [
+        "command(git status*)", "command(git rev-parse*)", "command(git diff*)",
+        "command(git log*)", "command(git branch*)", "command(git merge*)",
+        "command(git cherry-pick*)",
+    ],
+    "ship": [
+        "command(git status*)", "command(git rev-parse*)", "command(git branch*)",
+        "command(git remote*)", "command(git push*)", "command(gh pr create*)",
+        "command(gh pr edit*)", "command(gh pr comment*)", "command(gh pr view*)",
+        "command(gh pr list*)", "command(gh api*)",
+    ],
+    "implementation": [
+        "command(git status*)", "command(git diff*)", "command(git log*)",
+        "command(git rev-parse*)", "command(pnpm *)", "command(npm *)",
+        "command(npx *)", "command(node *)", "command(python3 *)", "command(pytest *)",
+        "command(cargo *)", "command(go *)", "command(docker compose *)",
+    ],
+    "simplify": [
+        "command(git status*)", "command(git diff*)", "command(git log*)",
+        "command(git rev-parse*)", "command(pnpm *)", "command(npm *)",
+        "command(npx *)", "command(node *)", "command(python3 *)", "command(pytest *)",
+        "command(cargo *)", "command(go *)",
+    ],
+}
 
 try:
     from . import agy_models, capabilities, usage_ledger
@@ -63,13 +103,23 @@ def git(repo, *args, strip=True):
     return proc.stdout.strip() if strip else proc.stdout.rstrip("\r\n")
 
 
-def command(bin_name, prompt, model, schema, mode, effort=None, sandbox=True):
+def session_settings(kind: str | None) -> str | None:
+    rules = KIND_ALLOW_COMMANDS.get(kind or "")
+    if not rules:
+        return None
+    return json.dumps({"permissions": {"allow": rules}}, separators=(",", ":"))
+
+
+def command(bin_name, prompt, model, schema, mode, effort=None, sandbox=True, kind=None):
     if not model or not model.strip():
         fail("Explicit model ID required (verify with agy models)")
     resolved_model, resolved_effort = resolve_model_effort(model, effort)
     cmd = [bin_name, "-p", prompt, "--model", resolved_model]
     if mode and mode != "default":
         cmd += ["--mode", mode]
+    settings_json = session_settings(kind)
+    if settings_json:
+        cmd += ["--settings", settings_json]
     cmd += ["--output-format", "json", "--json-schema", str(schema)]
     if mode in {"auto", "accept-edits", "default"} and sandbox:
         cmd.append("--sandbox")
@@ -78,16 +128,63 @@ def command(bin_name, prompt, model, schema, mode, effort=None, sandbox=True):
     return cmd
 
 
-def parse_response(raw, kind):
+def _extract_response_payload(text: str, required: set[str]) -> dict | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    candidates: list[str] = []
+    for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL):
+        candidates.append(match.group(1))
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    for line in reversed(stripped.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            candidates.append(line)
+    for raw_candidate in candidates:
+        try:
+            obj = json.loads(raw_candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and required <= obj.keys():
+            return obj
+    return None
+
+
+def parse_response(raw, kind, stderr=""):
     try:
         envelope = json.loads(raw)
     except json.JSONDecodeError:
-        fail("Antigravity did not return JSON")
+        detail = f" (stderr: {stderr.strip()[-400:]})" if stderr.strip() else ""
+        fail("Antigravity did not return JSON" + detail)
     if not isinstance(envelope, dict) or envelope.get("status") != "SUCCESS":
         fail("Antigravity returned unsuccessful result")
+    denied = envelope.get("denied_actions")
+    if isinstance(denied, list) and denied:
+        labels = []
+        for item in denied:
+            if isinstance(item, dict):
+                act = item.get("action") or "unknown"
+                disp = item.get("display_name")
+                labels.append(f"{act} ({disp})" if disp else str(act))
+            else:
+                labels.append(str(item))
+        hint = f" | stderr: {stderr.strip()[-300:]}" if stderr.strip() else ""
+        fail("Antigravity headless mode auto-denied tool(s): " + ", ".join(labels) + hint)
     payload = envelope.get("structured_output")
-    if not isinstance(payload, dict) or not REQUIRED[kind] <= payload.keys():
-        fail("Missing structured result fields")
+    required = REQUIRED[kind]
+    if not isinstance(payload, dict) or not required <= payload.keys():
+        fallback = _extract_response_payload(envelope.get("response", ""), required)
+        if fallback is not None:
+            return envelope, fallback
+        missing = sorted(required - (set(payload.keys()) if isinstance(payload, dict) else set()))
+        snippet = (envelope.get("response") or "").strip()[:200]
+        extra = f" | missing={','.join(missing)}"
+        if snippet:
+            extra += f" | response={snippet!r}"
+        if stderr.strip():
+            extra += f" | stderr={stderr.strip()[-300:]}"
+        fail("Missing structured result fields" + extra)
     return envelope, payload
 
 
@@ -163,10 +260,22 @@ def self_test():
     assert resolve_model_effort("gemini-4-neon-medium", "high") == ("gemini-4-neon-high", None)
     assert resolve_model_effort("gemini", "high") == ("gemini", "high")
     assert "--sandbox" not in command("agy", "test", "gemini-4-neon-medium", Path("/tmp/schema.json"), "auto", sandbox=False)
+    ship_cmd = command("agy", "ship", "gemini-4-neon-medium", Path("/tmp/schema.json"), "auto", kind="ship")
+    assert "--settings" in ship_cmd and "--dangerously-skip-permissions" not in ship_cmd
+    ship_settings = json.loads(ship_cmd[ship_cmd.index("--settings") + 1])
+    assert "command(gh pr create*)" in ship_settings["permissions"]["allow"]
+    assert not any("merge" in rule for rule in ship_settings["permissions"]["allow"])
     assert parse_porcelain(" M [core]/ui/src/App.svelte\n?? [core]/ui/new.ts") == ["[core]/ui/src/App.svelte", "[core]/ui/new.ts"]
     assert outside_ownership(["[core]/ui/src/App.svelte"], ["[core]/ui/**"]) == []
     payload = {k: [] for k in REQUIRED["review"]}
     assert parse_response(json.dumps({"status":"SUCCESS","structured_output":payload}), "review")[1] == payload
+    assert parse_response(json.dumps({"status":"SUCCESS","response":json.dumps(payload)}), "review")[1] == payload
+    try:
+        parse_response(json.dumps({"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}), "review")
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("Accepted denied_actions envelope")
     try:
         parse_response(json.dumps({"status":"ERROR"}), "review")
     except SystemExit:
@@ -233,15 +342,16 @@ def main():
     schema = SCHEMAS[args.kind]
     prompt = args.prompt.read_text(encoding="utf-8")
     is_readonly = args.kind in READONLY_KINDS
-    mode = args.mode or ("plan" if is_readonly else "auto")
+    mode = args.mode or ("default" if is_readonly else "auto")
     sandbox = (not args.no_sandbox) and (not is_readonly)
     resolved_model, _ = resolve_model_effort(model, args.effort)
-    cmd = command(agy_bin, prompt, model, schema, mode, args.effort, sandbox=sandbox)
+    cmd = command(agy_bin, prompt, model, schema, mode, args.effort, sandbox=sandbox, kind=args.kind)
+    worker_env = {**os.environ, "GEARBOX_WORKER_KIND": args.kind}
     started = time.time()
-    proc = subprocess.run(cmd, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    proc = subprocess.run(cmd, cwd=repo, env=worker_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if proc.returncode:
         fail("Antigravity exited " + str(proc.returncode) + ": " + proc.stderr[-800:])
-    envelope, payload = parse_response(proc.stdout, args.kind)
+    envelope, payload = parse_response(proc.stdout, args.kind, stderr=proc.stderr)
     paths = changed_paths(repo, base)
     if is_readonly and paths:
         fail(f"{args.kind} attempted to mutate the worktree")
@@ -272,7 +382,7 @@ def main():
         "usage": envelope.get("usage", {}), "duration_seconds": round(time.time() - started, 3),
         "changed_paths": paths, "ownership_violations": violating,
         "required_capabilities": args.required_capability,
-        "review_isolation": "plan-mode-plus-clean-tree-gate" if is_readonly else "not-applicable",
+        "review_isolation": "readonly-guard-plus-clean-tree-gate" if is_readonly else "not-applicable",
     }, indent=2) + "\n", encoding="utf-8")
     if args.run_dir:
         did = args.dispatch_id or f"gemini-{args.kind}-{int(started)}"
