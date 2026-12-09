@@ -1486,5 +1486,112 @@ class OutputStyleTests(unittest.TestCase):
             self.assertEqual(legacy["output_style"], "standard")
 
 
+class EngineeringGuardrailsTests(unittest.TestCase):
+    def test_repo_facts_detects_engineering_signals_and_missing_pillars(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache = root / "cache"
+            (root / "package.json").write_text(
+                json.dumps({
+                    "name": "app",
+                    "packageManager": "pnpm@9",
+                    "scripts": {"test": "vitest run", "lint": "biome check .", "arch:check": "depcruise src"},
+                    "dependencies": {"@opentelemetry/sdk-node": "0.50.0", "zod": "3.23.0"},
+                    "devDependencies": {"dependency-cruiser": "16.0.0", "vitest": "2.0.0"},
+                }),
+                encoding="utf-8",
+            )
+            (root / "tsconfig.json").write_text(
+                json.dumps({"compilerOptions": {"strict": True, "composite": True}}),
+                encoding="utf-8",
+            )
+            (root / ".dependency-cruiser.js").write_text("module.exports = {};\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "repo_facts_cache.py"),
+                    "--repo-root", str(root), "--auto", "--cache-dir", str(cache),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            facts = json.loads(proc.stdout)
+            sig = facts["engineering_signals"]
+            self.assertIn("config:.dependency-cruiser.js", sig["dependency_rules"])
+            self.assertIn("script:arch:check", sig["dependency_rules"])
+            self.assertIn("tsconfig:strict", sig["structure_policing"])
+            self.assertIn("@opentelemetry/sdk-node", sig["o11y"])
+            self.assertIn("zod", sig["formal_validation"])
+            self.assertIn("tsconfig:incremental-references", sig["fast_build"])
+            self.assertEqual(sig["missing_pillars"], ["feature_flags"])
+
+            facts_file = root / "facts.json"
+            facts_file.write_text(proc.stdout, encoding="utf-8")
+            vp_proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "verification_plan.py"), "--from-facts", str(facts_file)],
+                capture_output=True, text=True, check=True,
+            )
+            suggested = json.loads(vp_proc.stdout)
+            by_id = {c["id"]: c for c in suggested["checks"]}
+            self.assertEqual(by_id["arch-arch:check"]["kind"], "arch")
+            self.assertEqual(by_id["arch-arch:check"]["command"], "pnpm run arch:check")
+            self.assertEqual(by_id["structure-lint"]["kind"], "structure")
+            self.assertEqual(by_id["test-test"]["kind"], "test")
+
+    def test_evidence_duration_ms_timings_and_retro_bundle_includes_telemetry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / ".gearbox" / "runs" / "issue-9"
+            run_dir.mkdir(parents=True)
+            ev_file = run_dir / "evidence.json"
+            subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "evidence.py"), "add",
+                    "--file", str(ev_file), "--kind", "arch", "--sha", "abc123",
+                    "--status", "PASS", "--summary", "dep rules clean",
+                    "--command", "pnpm run arch:check", "--exit-code", "0", "--duration-ms", "1200",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "evidence.py"), "add",
+                    "--file", str(ev_file), "--kind", "build", "--sha", "abc123",
+                    "--status", "PASS", "--summary", "full build",
+                    "--command", "pnpm run build", "--exit-code", "0", "--duration-ms", "28500",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            timings_proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "evidence.py"), "timings",
+                    "--file", str(ev_file), "--slow-ms", "15000",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            report = json.loads(timings_proc.stdout)
+            self.assertEqual(report["total_timed"], 2)
+            self.assertEqual(report["total_duration_ms"], 29700)
+            self.assertEqual(len(report["slow_checks"]), 1)
+            self.assertEqual(report["slow_checks"][0]["command"], "pnpm run build")
+
+            # retro_bundle includes usage.json and harness-reports.jsonl and redacts secrets
+            (run_dir / "usage.json").write_text('{"items":[{"provider":"claude"}]}\n', encoding="utf-8")
+            (run_dir / "harness-reports.jsonl").write_text(
+                '{"issue":{"category":"missing_file","summary":"Authorization: Bearer secret_token_1234567890"}}\n',
+                encoding="utf-8",
+            )
+            out_dir = root / "diag"
+            b_proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "retro_bundle.py"),
+                    "--run-dir", str(run_dir), "--out", str(out_dir),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            manifest = json.loads(b_proc.stdout)
+            self.assertIn("usage.json", manifest["copied"])
+            self.assertIn("harness-reports.jsonl", manifest["copied"])
+            self.assertNotIn("secret_token_1234567890", (out_dir / "harness-reports.jsonl").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

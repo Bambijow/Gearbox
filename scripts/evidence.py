@@ -123,19 +123,55 @@ def reuse(data:dict,kind:str,sha:str|None,command:str|None,path:str|None,scope_f
         "reasons":reasons[-5:] or ["no matching evidence"]
     }
 
+def timings_report(data:dict,slow_ms:int=15000)->dict:
+    by_kind:dict[str,dict]={}
+    slow:list[dict]=[]
+    total_timed=0
+    total_ms=0
+    for item in data.get("items",[]):
+        dur=item.get("duration_ms")
+        if type(dur) is not int or dur<0:
+            continue
+        total_timed+=1
+        total_ms+=dur
+        kind=str(item.get("kind") or "unknown")
+        bucket=by_kind.setdefault(kind,{"count":0,"total_ms":0,"max_ms":0})
+        bucket["count"]+=1
+        bucket["total_ms"]+=dur
+        if dur>bucket["max_ms"]:
+            bucket["max_ms"]=dur
+        if dur>=slow_ms:
+            slow.append({
+                "id":item.get("id"),"kind":kind,"command":item.get("command"),
+                "duration_ms":dur,"status":item.get("status"),"sha":item.get("sha"),
+            })
+    slow.sort(key=lambda x:(-x["duration_ms"],x.get("id") or 0))
+    return {
+        "schema_version":1,
+        "total_timed":total_timed,
+        "total_duration_ms":total_ms,
+        "slow_threshold_ms":slow_ms,
+        "by_kind":by_kind,
+        "slow_checks":slow,
+    }
+
+
 def self_test()->None:
     with tempfile.TemporaryDirectory() as td:
         root=Path(td); dep=root/"ui.tsx"; dep.write_text("export const x=1")
         fp=scope_fingerprint(root,["ui.tsx"],{"viewport":"mobile"})
         p=root/"evidence.json"
         d={"schema_version":SCHEMA_VERSION,"items":[
-            {"id":1,"kind":"a11y","sha":"abc","scope_fingerprint":fp["scope_fingerprint"],"status":"PASS","summary":"ok","valid":True},
-            {"id":2,"kind":"test","sha":"abc","status":"PASS","command":"pytest x","summary":"x passes","valid":True},
+            {"id":1,"kind":"a11y","sha":"abc","scope_fingerprint":fp["scope_fingerprint"],"status":"PASS","summary":"ok","valid":True,"duration_ms":2400},
+            {"id":2,"kind":"test","sha":"abc","status":"PASS","command":"pytest x","summary":"x passes","valid":True,"duration_ms":22500},
         ]}
         save(p,d); loaded=load(p)
         assert reuse(loaded,"test","abc","pytest x",None,None)["reuse_basis"]=="exact_sha"
         cross=reuse(loaded,"a11y","def",None,None,fp["scope_fingerprint"])
         assert cross["reusable"] is True and cross["reuse_basis"]=="scope_fingerprint"
+        rep=timings_report(loaded,slow_ms=15000)
+        assert rep["total_timed"]==2 and rep["total_duration_ms"]==24900
+        assert len(rep["slow_checks"])==1 and rep["slow_checks"][0]["command"]=="pytest x"
         dep.write_text("export const x=2")
         fp2=scope_fingerprint(root,["ui.tsx"],{"viewport":"mobile"})
         assert fp2["scope_fingerprint"]!=fp["scope_fingerprint"]
@@ -159,7 +195,7 @@ def main()->int:
     a=sp.add_parser("add")
     a.add_argument("--file",required=True); a.add_argument("--kind",required=True); a.add_argument("--sha")
     a.add_argument("--scope-fingerprint"); a.add_argument("--status",required=True); a.add_argument("--summary",required=True)
-    a.add_argument("--command"); a.add_argument("--exit-code",type=int); a.add_argument("--path"); a.add_argument("--meta-json",default="{}")
+    a.add_argument("--command"); a.add_argument("--exit-code",type=int); a.add_argument("--duration-ms",type=int); a.add_argument("--path"); a.add_argument("--meta-json",default="{}")
     a.add_argument("--volatile",action="store_true"); a.add_argument("--ttl-seconds",type=int)
 
     a=sp.add_parser("reuse")
@@ -168,6 +204,9 @@ def main()->int:
 
     a=sp.add_parser("invalidate")
     a.add_argument("--file",required=True); a.add_argument("--sha"); a.add_argument("--scope-fingerprint"); a.add_argument("--reason",required=True)
+
+    a=sp.add_parser("timings")
+    a.add_argument("--file",required=True); a.add_argument("--slow-ms",type=int,default=15000)
 
     a=sp.add_parser("show"); a.add_argument("--file",required=True)
     sp.add_parser("self-test")
@@ -197,6 +236,8 @@ def main()->int:
         save(path,data); return 0
     if args.cmd=="show":
         print(json.dumps(redact_obj(data),indent=2)); return 0
+    if args.cmd=="timings":
+        print(json.dumps(redact_obj(timings_report(data,slow_ms=max(0,args.slow_ms))),indent=2)); return 0
     if args.cmd=="reuse":
         if not args.sha and not args.scope_fingerprint:
             raise SystemExit("reuse requires --sha or --scope-fingerprint")
@@ -212,6 +253,9 @@ def main()->int:
         }
         if args.command: item["command"]=redact_text(args.command)
         if args.exit_code is not None: item["exit_code"]=args.exit_code
+        if args.duration_ms is not None:
+            if args.duration_ms<0: raise SystemExit("--duration-ms must be non-negative")
+            item["duration_ms"]=args.duration_ms
         if args.path: item["path"]=redact_text(args.path)
         if args.ttl_seconds is not None:
             if args.ttl_seconds<=0: raise SystemExit("--ttl-seconds must be positive")

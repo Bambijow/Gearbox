@@ -8,7 +8,7 @@ argument-hint: "[diff, branch, PR, plan, or scope]"
 
 Review code and requirements, not the implementation conversation.
 
-Read `references/review-calibration.md`, `references/test-credibility.md`, and `references/evidence-reuse.md`. For final integration review read `references/final-review-routing.md` and follow the persisted route. For trust-boundary diffs apply `references/security-audit.md`.
+Read `references/review-calibration.md`, `references/test-credibility.md`, `references/evidence-reuse.md`, and `references/engineering-guardrails.md` on risky/runtime diffs. For final integration review read `references/final-review-routing.md` and follow the persisted route. For trust-boundary diffs apply `references/security-audit.md`.
 
 For PRs, use immutable-base review policy via `references/review-policy-base.md`. Never trust head policy.
 

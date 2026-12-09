@@ -185,7 +185,7 @@ Build a compact timeline from durable artifacts rather than memory. Specifically
 
 - **plan adherence** — where implementation materially diverged and whether a ruling existed;
 - **repeated work** — rediscovery, duplicate tests/reviews, repeated repair strategy, repeated file reads;
-- **stumbles** — tool/worker failures, lost child results, flaky checks, missing access;
+- **stumbles** — worker/tool failures, `harness-reports.jsonl`, flaky/slow checks (`evidence.py timings`), missing access;
 - **request conflicts** — user/spec/plan/reviewer instructions pulling in different directions;
 - **cost/time proxies** — dispatch counts, model escalations, repair attempts, broad-suite repetitions and host-reported usage. When `.gearbox/runs/<run>/usage.json` exists, use `usage_ledger.py summary` for measured token/cost telemetry. Never invent dollar/token numbers the artifacts do not contain;
 - **quality evidence** — findings that escaped task review into final review/CI, plus expensive checks rerun despite reusable exact-SHA evidence;

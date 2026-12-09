@@ -522,7 +522,9 @@
       "cargo-toml",
       "go-mod",
       "workflow-yaml",
-      "requirements"
+      "requirements",
+      "arch-config",
+      "lint-config"
     ]
   },
   "video_models": {

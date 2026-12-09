@@ -39,7 +39,7 @@ A useful spec contains:
 5. **Domain and data rules**: invariants, state transitions, ownership, compatibility constraints.
 6. **Interfaces**: API, CLI, UI, events, configuration, or operational touch points when relevant.
 7. **Acceptance scenarios**: concrete examples that can later become tests.
-8. **Operational concerns**: migration, rollout, observability, security, performance, rollback, or backwards compatibility when material.
+8. **Operational concerns**: migration, rollout (feature flag / kill switch when risk warrants), o11y tracing/logs/metrics, security, performance, boundary validation/invariants, rollback, or backwards compatibility when material (`references/engineering-guardrails.md`).
 9. **Open decisions**: only unresolved items that truly block planning.
 
 Avoid implementation task lists in the spec. A spec describes the destination and constraints; `/plan` decides the route. Keep ordinary specs compact: include only facts and decisions downstream workers/reviewers will actually need, rather than preserving the whole discovery narrative.

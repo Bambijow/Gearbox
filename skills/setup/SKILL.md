@@ -11,7 +11,7 @@ Before setup, check for the former `.steelthread/` project directory. If `.gearb
 
 Read repository instructions and build/CI manifests; reuse existing conventions.
 
-Detect specs/ADR/runbook locations, existing `GLOSSARY.md` / `GLOSSARY-MAP.md` contexts, any established research-note convention, repository-native tests/lint/typecheck/build/e2e commands, GitHub remote/base branch, UI evidence tooling, `gemini`, external capabilities/MCPs, and Ponytail availability. Do not create glossary/ADR/research docs during setup merely because Gearbox supports them. Keep `docs/solutions/` canonical.
+Detect specs/ADR/runbook locations, `GLOSSARY.md`/`GLOSSARY-MAP.md`, research-note conventions, tests/lint/typecheck/arch/build/e2e commands, GitHub base branch, UI tooling, `gemini`, MCPs, and Ponytail. Run `scripts/repo_facts_cache.py --auto` (`engineering_signals`, `references/engineering-guardrails.md`) and `scripts/verification_plan.py --from-facts` to seed checks. Keep `docs/solutions/` canonical; do not create unused docs.
 
 ## Capability preflight
 
@@ -90,6 +90,7 @@ gemini_bin: agy
 ponytail: preferred
 test_commands: []
 check_commands: []
+arch_commands: []
 ui_commands: []
 verification_catalog: []
 ---

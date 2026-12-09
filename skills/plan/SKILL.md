@@ -27,7 +27,7 @@ Extract one compact **Global Constraints** block, then split work into the small
 - implementation decisions a capable worker cannot safely choose alone;
 - focused verification, including test credibility for behavior-bearing tests;
 - optional same-shape `batch_key`/members;
-- migration/rollout/rollback when relevant.
+- migration, rollout/feature flag, o11y tracing, and boundary validation when material (`references/engineering-guardrails.md`).
 
 Prefer vertical integration over horizontal "all models / all services / all tests" phases. Continuously schedule the ready frontier; do not encode rigid waves.
 

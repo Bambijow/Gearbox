@@ -11,8 +11,8 @@ from redact import redact_text
 
 TEXT_SUFFIXES={".json",".jsonl",".yaml",".yml",".md",".txt",".log",".diff",".patch"}
 DEFAULT_NAMES={
-    "state.json","dag.yaml","evidence.json","learning-candidates.md",
-    "pr-technical-report.md","pr-body.md","spec.md","repo-facts.md"
+    "state.json","dag.yaml","evidence.json","usage.json","harness-reports.jsonl",
+    "learning-candidates.md","pr-technical-report.md","pr-body.md","spec.md","repo-facts.md"
 }
 
 def bundle(run: Path, out: Path, max_file: int=500_000, max_total: int=5_000_000, make_zip: bool=False) -> dict:
