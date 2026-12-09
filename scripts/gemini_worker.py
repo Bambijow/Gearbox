@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -230,11 +231,48 @@ def outside_ownership(paths, owned):
         p == root or p.startswith(root + "/") for root in roots)]
 
 
+def is_linked_worktree(repo: Path) -> bool:
+    return (repo / ".git").is_file()
+
+
+def _next_attempt_path(path: Path, suffix: str | None = None) -> Path:
+    ext = suffix if suffix is not None else path.suffix
+    stem = path.name[:-len(path.suffix)] if path.suffix else path.name
+    n = 1
+    while True:
+        cand = path.parent / f"{stem}.attempt-{n}{ext}"
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def _archive_existing(path: Path) -> Path | None:
+    if not path.is_file():
+        return None
+    dst = _next_attempt_path(path)
+    shutil.copy2(path, dst)
+    return dst
+
+
+def _write_failure_log(result_path: Path, info: dict) -> Path:
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    dst = _next_attempt_path(result_path, suffix=".error.json")
+    payload = {**info, "recorded_at": int(time.time())}
+    if info.get("sandbox") and info.get("linked_worktree") and info.get("kind") in {"integrate", "ship"}:
+        payload["hint"] = (
+            "Linked git worktree (.git file points to parent repo) can conflict with --sandbox "
+            "on git writes/race builds; re-verify clean tree and retry with --no-sandbox."
+        )
+    dst.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return dst
+
+
 def _record_usage(run_dir: Path, dispatch_id: str, kind: str, model: str, effort: str | None,
                   task_kind: str | None, outcome: str, usage: dict) -> None:
     path = run_dir / "usage.json"
     data = usage_ledger.load(path)
     if any(item.get("dispatch_id") == dispatch_id for item in data["items"]):
+        usage_ledger.reconcile_state(run_dir)
         return
     item = {
         "dispatch_id": dispatch_id,
@@ -262,6 +300,7 @@ def _record_usage(run_dir: Path, dispatch_id: str, kind: str, model: str, effort
                 item[dst] = int(val) if dst.endswith("_tokens") else float(val)
     data["items"].append(item)
     usage_ledger.save(path, data)
+    usage_ledger.reconcile_state(run_dir)
 
 
 def self_test():
@@ -317,6 +356,27 @@ def self_test():
         raise AssertionError("Accepted failed execution")
     assert outside_ownership(["src/a.py", "docs/readme.md"], ["src"]) == ["docs/readme.md"]
     assert "verify" in READONLY_KINDS and "simplify" in OWNED_REQUIRED_KINDS
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        wt = tdir / "wt"
+        wt.mkdir()
+        (wt / ".git").write_text("gitdir: /tmp/parent/.git/worktrees/wt\n", encoding="utf-8")
+        assert is_linked_worktree(wt)
+        res = tdir / "result.json"
+        res.write_text('{"status":"failed"}\n', encoding="utf-8")
+        archived = _archive_existing(res)
+        assert archived and archived.name == "result.attempt-1.json"
+        err_log = _write_failure_log(res, {
+            "reason": "sandbox blocked", "returncode": 1, "kind": "integrate",
+            "model": "gemini-4-hydrogen-low", "sandbox": True, "linked_worktree": True,
+        })
+        err_data = json.loads(err_log.read_text(encoding="utf-8"))
+        assert err_log.name == "result.attempt-1.error.json" and "--no-sandbox" in err_data.get("hint", "")
+        rd = tdir / "run"
+        usage_ledger.save(rd / "state.json", {"budgets": {"max_gemini_dispatches": 5}, "usage": {"gemini_dispatches": 0, "worker_dispatches": 0, "review_dispatches": 0}})
+        _record_usage(rd, "d1", "implementation", "gemini-4-neon-medium", None, "backend", "success", {"input_tokens": 10, "output_tokens": 5})
+        st = json.loads((rd / "state.json").read_text(encoding="utf-8"))
+        assert st["usage"]["gemini_dispatches"] == 1 and st["usage"]["worker_dispatches"] == 1
     print("PASS: gemini-worker self-test")
 
 
@@ -342,6 +402,7 @@ def main():
     ap.add_argument("--dispatch-id", help="Optional dispatch identifier for usage.json.")
     ap.add_argument("--task-kind", help="Optional task kind metadata for usage.json.")
     ap.add_argument("--no-sandbox", action="store_true", help="Disable agy --sandbox when Windows terminal sandbox blocks shell/Docker tests; isolated worktree and owned-path checks still apply.")
+    ap.add_argument("--allow-over-budget", action="store_true", help="Allow dispatch even if state.json dispatch budgets are exhausted.")
     ap.add_argument("--mode", choices=["auto", "accept-edits", "plan", "default"], default=None)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -369,6 +430,11 @@ def main():
         if not live["ok"]:
             fail(live["reason"] or "CAPABILITY_BLOCKED: required capabilities not live-verified")
 
+    if args.run_dir and not args.allow_over_budget and (args.run_dir / "state.json").is_file():
+        bcheck = usage_ledger.check_dispatch_budget(args.run_dir, provider="gemini", kind=args.kind)
+        if not bcheck["allowed"]:
+            fail("BUDGET_EXCEEDED: " + "; ".join(bcheck["reasons"]))
+
     base = git(repo, "rev-parse", "HEAD")
     if git(repo, "status", "--porcelain"):
         fail("Worker worktree must be clean before execution")
@@ -377,19 +443,65 @@ def main():
     is_readonly = args.kind in READONLY_KINDS
     mode = args.mode or ("default" if is_readonly else "auto")
     sandbox = (not args.no_sandbox) and (not is_readonly)
+    linked_wt = is_linked_worktree(repo)
     resolved_model, _ = resolve_model_effort(model, args.effort)
     cmd = command(agy_bin, prompt, model, schema, mode, args.effort, sandbox=sandbox, kind=args.kind)
     worker_env = {**os.environ, "GEARBOX_WORKER_KIND": args.kind}
     started = time.time()
     proc = subprocess.run(cmd, cwd=repo, env=worker_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    elapsed = round(time.time() - started, 3)
     if proc.returncode:
-        fail("Antigravity exited " + str(proc.returncode) + ": " + proc.stderr[-800:])
-    envelope, payload = parse_response(proc.stdout, args.kind, stderr=proc.stderr)
+        err_path = _write_failure_log(args.result, {
+            "reason": f"Antigravity exited {proc.returncode}",
+            "returncode": proc.returncode,
+            "kind": args.kind,
+            "model": resolved_model,
+            "sandbox": sandbox,
+            "linked_worktree": linked_wt,
+            "duration_seconds": elapsed,
+            "stderr_tail": proc.stderr[-2000:],
+            "stdout_tail": proc.stdout[-1000:],
+        })
+        hint = " (linked worktree + --sandbox; consider --no-sandbox)" if (sandbox and linked_wt and args.kind in {"integrate", "ship"}) else ""
+        fail(f"Antigravity exited {proc.returncode}{hint} [log: {err_path}]: " + proc.stderr[-800:])
+    try:
+        envelope, payload = parse_response(proc.stdout, args.kind, stderr=proc.stderr)
+    except SystemExit:
+        _write_failure_log(args.result, {
+            "reason": "parse_response failed",
+            "returncode": proc.returncode,
+            "kind": args.kind,
+            "model": resolved_model,
+            "sandbox": sandbox,
+            "linked_worktree": linked_wt,
+            "duration_seconds": elapsed,
+            "stderr_tail": proc.stderr[-2000:],
+            "stdout_tail": proc.stdout[-2000:],
+        })
+        raise
     paths = changed_paths(repo, base)
     if is_readonly and paths:
+        _write_failure_log(args.result, {
+            "reason": f"{args.kind} attempted to mutate the worktree",
+            "changed_paths": paths,
+            "kind": args.kind,
+            "model": resolved_model,
+            "sandbox": sandbox,
+            "linked_worktree": linked_wt,
+            "duration_seconds": elapsed,
+        })
         fail(f"{args.kind} attempted to mutate the worktree")
     violating = outside_ownership(paths, args.owned_path) if args.owned_path else []
     if violating:
+        _write_failure_log(args.result, {
+            "reason": "Ownership violations",
+            "ownership_violations": violating,
+            "kind": args.kind,
+            "model": resolved_model,
+            "sandbox": sandbox,
+            "linked_worktree": linked_wt,
+            "duration_seconds": elapsed,
+        })
         fail("Ownership violations: " + ", ".join(violating))
 
     if args.commit_message and not is_readonly and payload.get("status") != "failed":
@@ -403,20 +515,34 @@ def main():
         payload["changed_files"] = paths
 
     args.result.parent.mkdir(parents=True, exist_ok=True)
+    _archive_existing(args.result)
     args.result.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     metadata = args.meta or args.result.with_suffix(".meta.json")
     metadata.parent.mkdir(parents=True, exist_ok=True)
+    _archive_existing(metadata)
     metadata.write_text(json.dumps({
         "provider": "gemini", "kind": args.kind, "model": model, "resolved_model": resolved_model,
-        "effort": args.effort, "mode": mode, "sandbox": sandbox, "base_sha": base,
+        "effort": args.effort, "mode": mode, "sandbox": sandbox, "linked_worktree": linked_wt, "base_sha": base,
         "head_sha": git(repo, "rev-parse", "HEAD"),
         "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
         "result_sha256": hashlib.sha256(args.result.read_bytes()).hexdigest(),
-        "usage": envelope.get("usage", {}), "duration_seconds": round(time.time() - started, 3),
+        "usage": envelope.get("usage", {}), "duration_seconds": elapsed,
         "changed_paths": paths, "ownership_violations": violating,
         "required_capabilities": args.required_capability,
         "review_isolation": "readonly-guard-plus-clean-tree-gate" if is_readonly else "not-applicable",
     }, indent=2) + "\n", encoding="utf-8")
+    if payload.get("status") == "failed":
+        _write_failure_log(args.result, {
+            "reason": "worker returned status=failed",
+            "summary": payload.get("summary", ""),
+            "risks": payload.get("risks", []),
+            "kind": args.kind,
+            "model": resolved_model,
+            "sandbox": sandbox,
+            "linked_worktree": linked_wt,
+            "duration_seconds": elapsed,
+            "stderr_tail": proc.stderr[-2000:],
+        })
     if args.run_dir:
         did = args.dispatch_id or f"gemini-{args.kind}-{int(started)}"
         outcome = "success" if payload.get("status") in {"success", "approved"} else "failure"

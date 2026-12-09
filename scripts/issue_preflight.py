@@ -15,11 +15,18 @@ from pathlib import Path
 from typing import Any
 
 DEPENDENCY_LINE = re.compile(
-    r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(?:Dépendances|Dependencies|Depends on|Blocked by)(?:\*\*)?\s*:\s*(.*)$"
+    r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(?:Dépendances|Dependencies|Depends on|Blocked by|Bloqué par)(?:\*\*)?\s*:\s*(.*)$"
 )
+DEPENDENCY_HEADING = re.compile(r"(?i)^#{1,6}\s*(?:Dépendances|Dependencies)\s*$")
+DEPENDENCY_BLOCK_PHRASE = re.compile(r"(?i)\b(?:Bloqué par|Blocked by|Depends on|Dépend de)\b(.*)$")
 DOCUMENT_LINE = re.compile(
     r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(Fichier source|Source spec|Document de conventions)(?:\*\*)?\s*:\s*(.*)$"
 )
+DOCUMENT_HEADING = re.compile(
+    r"(?i)^#{1,6}\s*(Fichier source|Source spec|Document de conventions)\s*$"
+)
+ANY_HEADING = re.compile(r"^#{1,6}\s+\S")
+PAREN_NOTE = re.compile(r"\([^)]*\)")
 REFERENCE = re.compile(r"(?<![\w/])US-\d{3}\b|(?<![\w/])#\d+\b", re.I)
 ISSUE_URL = re.compile(r"^https://github\.com/([^/]+)/([^/]+)/issues/(\d+)(?:[/?#].*)?$")
 SOURCE_CODE = re.compile(r"(?<!\w)\x60([^\x60]+\.md)\x60")
@@ -41,14 +48,51 @@ def run_gh(*args: str) -> Any:
         raise PreflightError("GitHub CLI did not return valid JSON") from exc
 
 
+def _extract_refs(text: str, out: list[str]) -> None:
+    # Strip parenthetical context such as "(partie de #1)" so non-blocking epic
+    # notes do not falsely register as prerequisite blockers.
+    cleaned = PAREN_NOTE.sub("", text)
+    for ref in REFERENCE.findall(cleaned):
+        key = ref.upper()
+        if key not in out:
+            out.append(key)
+
+
+def _extract_doc_path(value: str) -> str:
+    path_match = SOURCE_CODE.search(value)
+    if path_match:
+        return path_match.group(1)
+    link = MARKDOWN_LINK.search(value)
+    if link:
+        # Accept browser links to the same repository once repo identity
+        # is checked when resolving the path.
+        return link.group(1)
+    stripped = re.sub(r"^\s*[-*]\s*", "", value).strip()
+    return stripped.split()[0] if stripped else ""
+
+
 def parse_dependencies(body: str) -> list[str]:
-    """Only parse explicitly declared dependency lines, never incidental references."""
+    """Only parse explicitly declared dependency lines or ## Dependencies sections."""
     result: list[str] = []
     for match in DEPENDENCY_LINE.finditer(body):
-        for ref in REFERENCE.findall(match.group(1)):
-            key = ref.upper()
-            if key not in result:
-                result.append(key)
+        _extract_refs(match.group(1), result)
+    in_dep_section = False
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if DEPENDENCY_HEADING.match(line):
+            in_dep_section = True
+            continue
+        if in_dep_section:
+            if ANY_HEADING.match(line):
+                in_dep_section = False
+                continue
+            if not line or DEPENDENCY_LINE.match(line):
+                continue
+            phrase = DEPENDENCY_BLOCK_PHRASE.search(line)
+            if phrase:
+                _extract_refs(phrase.group(1), result)
+            elif line.startswith(("-", "*")):
+                _extract_refs(line, result)
     return result
 
 
@@ -56,20 +100,27 @@ def parse_documents(body: str) -> dict[str, str]:
     result: dict[str, str] = {}
     for match in DOCUMENT_LINE.finditer(body):
         key, value = match.group(1).lower(), match.group(2)
-        path_match = SOURCE_CODE.search(value)
-        if path_match:
-            path = path_match.group(1)
-        else:
-            link = MARKDOWN_LINK.search(value)
-            if link:
-                url = link.group(1)
-                # Accept browser links to the same repository once repo identity
-                # is checked when resolving the path.
-                path = url
-            else:
-                path = value.strip().split()[0] if value.strip() else ""
+        path = _extract_doc_path(value)
         if path:
             result["conventions" if key == "document de conventions" else "source_spec"] = path
+    active_doc_field: str | None = None
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        heading_match = DOCUMENT_HEADING.match(line)
+        if heading_match:
+            key = heading_match.group(1).lower()
+            active_doc_field = "conventions" if key == "document de conventions" else "source_spec"
+            continue
+        if active_doc_field:
+            if ANY_HEADING.match(line):
+                active_doc_field = None
+                continue
+            if not line:
+                continue
+            path = _extract_doc_path(line)
+            if path and active_doc_field not in result:
+                result[active_doc_field] = path
+                active_doc_field = None
     return result
 
 
@@ -143,6 +194,30 @@ def resolve_dependency(ref: str, repo: str, current_number: int) -> dict[str, An
     raise PreflightError(f"{ref} (#{number}): no merged closing PR commit verified in {default}")
 
 
+def check_local_base_freshness(root: Path) -> list[str]:
+    """Warn if local HEAD is behind origin's default branch (read-only check)."""
+    warnings: list[str] = []
+    try:
+        ref = subprocess.run(
+            ["git", "-C", str(root), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        remote_ref = ref.stdout.strip() if ref.returncode == 0 and ref.stdout.strip() else "origin/main"
+        behind = subprocess.run(
+            ["git", "-C", str(root), "rev-list", "--count", f"HEAD..{remote_ref}"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if behind.returncode == 0:
+            count = int(behind.stdout.strip() or "0")
+            if count > 0:
+                warnings.append(
+                    f"Local HEAD is {count} commit(s) behind {remote_ref}; run 'git fetch origin && git merge --ff-only {remote_ref}' before inspecting/planning"
+                )
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+    return warnings
+
+
 def verify_issue(issue: dict[str, Any], repo: str, root: Path) -> dict[str, Any]:
     number = int(issue["number"])
     body = issue.get("body") or ""
@@ -151,6 +226,9 @@ def verify_issue(issue: dict[str, Any], repo: str, root: Path) -> dict[str, Any]
         "status": "PASS", "issue": number, "repository": repo,
         "source_spec": None, "conventions": None, "dependencies": [], "errors": [],
     }
+    warnings = check_local_base_freshness(root)
+    if warnings:
+        report["warnings"] = warnings
     for field in ("source_spec", "conventions"):
         if field in documents:
             try:
@@ -168,6 +246,31 @@ def verify_issue(issue: dict[str, Any], repo: str, root: Path) -> dict[str, Any]
     return report
 
 
+def self_test() -> None:
+    issue7_body = (
+        "## Dependencies\n"
+        "- Bloqué par #5 (et aligné sur le contrat K8s de #3, partie de #1).\n\n"
+        "## Source spec\n"
+        "- [`SPECIFICATIONS.md`](https://github.com/Bambijow/saas_devops/blob/main/SPECIFICATIONS.md) (§5.4)\n"
+    )
+    assert parse_dependencies(issue7_body) == ["#5"], parse_dependencies(issue7_body)
+    assert parse_documents(issue7_body) == {"source_spec": "SPECIFICATIONS.md"}, parse_documents(issue7_body)
+
+    issue8_body = (
+        "## Dependencies\n"
+        "- Bloqué par #3 et #7 (partie de #1).\n\n"
+        "## Source spec\n"
+        "- [SPECIFICATIONS.md](https://github.com/Bambijow/saas_devops/blob/main/SPECIFICATIONS.md)\n"
+    )
+    assert parse_dependencies(issue8_body) == ["#3", "#7"], parse_dependencies(issue8_body)
+    assert parse_documents(issue8_body)["source_spec"].endswith("SPECIFICATIONS.md")
+
+    legacy_body = "Blocked by: US-203, #42\nSource spec: `docs/spec.md`\nDocument de conventions: `docs/conv.md`\n"
+    assert parse_dependencies(legacy_body) == ["US-203", "#42"]
+    assert parse_documents(legacy_body) == {"source_spec": "docs/spec.md", "conventions": "docs/conv.md"}
+    print("PASS: issue_preflight self-test")
+
+
 def parse_issue_reference(reference: str, repo: str) -> int:
     if reference.isdigit():
         return int(reference)
@@ -179,11 +282,17 @@ def parse_issue_reference(reference: str, repo: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check issue prerequisites and local source specs")
-    parser.add_argument("--issue", required=True, help="Issue number or same-repository URL")
+    parser.add_argument("--issue", help="Issue number or same-repository URL")
     parser.add_argument("--repo-root", default=".")
     parser.add_argument("--repo", help="owner/repository (default: discover using gh)")
     parser.add_argument("--output", help="Write JSON result, e.g. .gearbox/runs/issue-N/issue-preflight.json")
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
+    if not args.issue:
+        parser.error("--issue is required unless --self-test is set")
     report: dict[str, Any]
     try:
         root = Path(args.repo_root).resolve()

@@ -13,9 +13,10 @@ import time
 from pathlib import Path
 
 try:
-    from . import agy_models
+    from . import agy_models, usage_ledger
 except ImportError:
     import agy_models
+    import usage_ledger
 
 SCHEMA_VERSION=9
 DEFAULT_BUDGETS={
@@ -337,6 +338,21 @@ def human_resolve(d, answers=None, response=""):
     d["pending"]=[x for x in d.get("pending",[]) if not str(x).startswith("human:")]
     return hi
 
+def sync_usage_from_ledger(run, d):
+    up = Path(run) / "usage.json"
+    if not up.is_file():
+        return False
+    counts = usage_ledger.dispatch_counts(usage_ledger.load(up))
+    usage = d.setdefault("usage", {})
+    changed = False
+    for k, v in counts.items():
+        cur = int(usage.get(k, 0) or 0)
+        if v > cur:
+            usage[k] = v
+            changed = True
+    return changed
+
+
 def self_test():
     with tempfile.TemporaryDirectory() as td:
         root=Path(td)
@@ -388,6 +404,9 @@ def self_test():
         legacy={"schema_version":8,"run_id":"legacy"}
         legacy,changed=normalize(legacy)
         assert changed and legacy["output_style"]=="standard"
+        usage_ledger.save(run/"usage.json",{"schema_version":2,"items":[{"provider":"gemini","kind":"implementation"},{"provider":"claude","kind":"review"}]})
+        assert sync_usage_from_ledger(run,d)
+        assert d["usage"]["gemini_dispatches"]==1 and d["usage"]["worker_dispatches"]==1 and d["usage"]["review_dispatches"]==1
     print("PASS: run-state plan approval self-test")
     return 0
 
@@ -396,7 +415,8 @@ def main():
     sp=ap.add_subparsers(dest="cmd",required=True)
     a=sp.add_parser("init"); a.add_argument("--run-dir",required=True); a.add_argument("--run-id",required=True); a.add_argument("--cwd",type=Path); a.add_argument("--config",type=Path); a.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"]); a.add_argument("--low-token",action="store_true"); a.add_argument("--output-style",choices=["standard","terse","caveman","from-config"],default=None); a.add_argument("--caveman",action="store_true")
     a=sp.add_parser("show"); a.add_argument("--run-dir",required=True)
-    a=sp.add_parser("transition"); a.add_argument("--run-dir",required=True); a.add_argument("--phase",required=True); a.add_argument("--status"); a.add_argument("--cycle",type=int)
+    a=sp.add_parser("transition"); a.add_argument("--run-dir",required=True); a.add_argument("--phase",required=True); a.add_argument("--status"); a.add_argument("--cycle",type=int); a.add_argument("--require-evidence",action="store_true")
+    a=sp.add_parser("sync-usage"); a.add_argument("--run-dir",required=True)
     a=sp.add_parser("set"); a.add_argument("--run-dir",required=True); a.add_argument("--key",required=True); a.add_argument("--json",required=True)
     a=sp.add_parser("consume"); a.add_argument("--run-dir",required=True); a.add_argument("--kind",choices=["worker","gemini","review","model-escalation","pr-repair"],required=True); a.add_argument("--count",type=int,default=1)
     a=sp.add_parser("lock"); a.add_argument("--run-dir",required=True); a.add_argument("--break-stale",action="store_true"); a.add_argument("--stale-seconds",type=int,default=21600)
@@ -563,9 +583,19 @@ def main():
         return 0
 
     elif args.cmd=="transition":
+        sync_usage_from_ledger(run,d)
+        if args.require_evidence and args.phase=="SHIP" and not (run/"evidence.json").is_file():
+            die("cannot transition to SHIP without evidence.json",5)
         d["phase"]=args.phase
         if args.status: d["status"]=args.status
         if args.cycle is not None: d["cycle"]=args.cycle
+
+    elif args.cmd=="sync-usage":
+        sync_usage_from_ledger(run,d)
+        d["updated_at"]=int(time.time())
+        save(p,d)
+        print(json.dumps({"usage":d["usage"],"budgets":d["budgets"],"evidence_present":(run/"evidence.json").is_file()},indent=2))
+        return 0
 
     elif args.cmd=="set":
         cur=d; parts=args.key.split(".")
@@ -574,6 +604,7 @@ def main():
         cur[parts[-1]]=json.loads(args.json)
 
     elif args.cmd=="consume":
+        sync_usage_from_ledger(run,d)
         if d.get("status")=="BLOCKED" and (d.get("blocker") or {}).get("code")=="SPEC_BLOCKED" and args.kind in ("worker","gemini","review","model-escalation"):
             die("cannot consume implementation/model/review budget while SPEC_BLOCKED",5)
         if args.kind in ("worker","gemini","review","model-escalation"):
