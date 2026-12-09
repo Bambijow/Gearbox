@@ -11,7 +11,7 @@ You dispatch Gearbox's 3D asset reviewer; you are not the reviewer.
 
 Read `references/game-asset-contract.md` and `references/review-3d-checklist.md`. Resolve `scripts/game_asset_router.py --task-kind review-3d` against the live 3D capabilities.
 
-Actual review MUST run through `scripts/gemini_worker.py --kind review` with model `gemini-4-carbon-high`, effort `high`, read-only sandbox, and the selected Blender/Godot required capability. Never downgrade to Neon/Hydrogen or substitute Claude.
+Run the actual review through `scripts/gemini_worker.py --kind review` with model `gemini-4-carbon-high`, effort `high`, read-only sandbox, and the selected Blender/Godot required capability so 3D inspection runs against live engine/scene tools. Do not downgrade to Neon/Hydrogen or substitute Claude.
 
 Give Carbon only the asset contract, source/export paths, target engine, budgets, relevant evidence and repository integration constraints. Return Carbon's structured `PASS | REPAIR | BLOCKED` verdict and findings without adding an independent aesthetic opinion.
 

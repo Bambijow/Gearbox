@@ -40,6 +40,8 @@ DEFAULTS = {
     "autopilot_escalate_questions": "true",
     "autopilot_runner": "auto",
     "autopilot_model": "",
+    "autopilot_effort": "",
+    "autopilot_max_budget_usd": "",
     "autopilot_agy_mode": "auto",
     "autopilot_agy_no_sandbox": "false",
     "gemini_bin": "agy",
@@ -47,7 +49,10 @@ DEFAULTS = {
     "token_profile": "",
 }
 MAX_CONSECUTIVE_FAILURES = 3
-DEP_LINE = re.compile(r"(d[ée]pend|depends on|blocked by|requires)", re.I)
+DEP_LINE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:d[ée]pend(?:\s+de|ances?)|depend(?:s\s+on|enc(?:y|ies))|blocked\s+by|requires)(?::)?(?:\*\*)?(?:\s*:|\s|$)",
+    re.I,
+)
 GITHUB_SLUG = re.compile(r"^(?:https://github\.com/|git@github\.com:)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
 
 # (args, cwd, timeout) -> (returncode, stdout, stderr); injectable for tests.
@@ -427,7 +432,7 @@ class Autopilot:
             return "agy", agy_bin
         return "claude", "claude"
 
-    def build_child_command(self, prompt: str) -> list[str]:
+    def build_child_command(self, prompt: str, timeout: float | None = None) -> list[str]:
         kind, binary = self.resolve_runner()
         if kind == "agy":
             resolved_cfg = agy_models.resolve_config(self.repo)
@@ -444,16 +449,52 @@ class Autopilot:
             if mode in {"auto", "accept-edits", "default"} and not no_sandbox:
                 cmd.append("--sandbox")
             return cmd
-        cmd = [binary, "-p", prompt, "--permission-mode", self.cfg["autopilot_permission_mode"]]
+        cmd = [
+            binary,
+            "-p", prompt,
+            "--permission-mode", self.cfg["autopilot_permission_mode"],
+            "--exclude-dynamic-system-prompt-sections",
+        ]
         model = (self.cfg.get("autopilot_model") or "").strip()
         if model:
             cmd += ["--model", model]
+        effort = (self.cfg.get("autopilot_effort") or "").strip().lower()
+        if effort in {"low", "medium", "high", "xhigh", "max"}:
+            cmd += ["--effort", effort]
+        budget_raw = (self.cfg.get("autopilot_max_budget_usd") or "").strip()
+        budget_val: float | None = None
+        if budget_raw:
+            try:
+                parsed = float(budget_raw)
+                if parsed > 0:
+                    budget_val = parsed
+                    cmd += ["--max-budget-usd", f"{parsed:.4f}".rstrip("0").rstrip(".")]
+            except ValueError:
+                pass
+        signals: list[str] = []
+        if timeout is not None and timeout > 0:
+            signals.append(f"wall_timeout={int(timeout)}s (~{max(1, int(round(timeout / 60)))}m)")
+        if budget_val is not None:
+            signals.append(f"max_budget_usd=${budget_val:g}")
+        if effort in {"low", "medium", "high", "xhigh", "max"}:
+            signals.append(f"effort={effort}")
+        if signals:
+            cmd += [
+                "--append-system-prompt",
+                (
+                    "Unattended Gearbox autopilot child run. "
+                    f"Real resource limits: {', '.join(signals)}. "
+                    "Plan around these limits, keep required human/merge approvals intact, "
+                    "do not stop early while work remains inside the budget, and record any "
+                    "missing file, broken credential, or failing harness tool clearly."
+                ),
+            ]
         return cmd
 
     def child(self, prompt: str, name: str, timeout: float) -> int:
         """One fresh orchestrator process per unit of work; its transcript goes to the run log."""
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        code, out, err = self.run(self.build_child_command(prompt), self.repo, timeout)
+        code, out, err = self.run(self.build_child_command(prompt, timeout=timeout), self.repo, timeout)
         (self.log_dir / f"{name}.log").write_text(out + ("\n--- stderr ---\n" + err if err else ""), encoding="utf-8")
         return code
 
@@ -630,6 +671,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-hours", type=float)
     p.add_argument("--runner", choices=["auto", "agy", "claude"], help="Override autopilot_runner from .gearbox/config.md")
     p.add_argument("--model", help="Override autopilot_model (e.g. configured Neon slug for agy)")
+    p.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"], help="Override autopilot_effort for Claude child runs")
+    p.add_argument("--max-budget-usd", type=float, help="Optional hard USD budget backstop per Claude child run")
     p.add_argument("--low-token", action="store_true", help="Run child Gearbox issues in low-token mode")
     p.add_argument("--token-profile", choices=["low", "low-token", "efficient", "strict"], help="Override token_profile from .gearbox/config.md")
     p.add_argument("--no-escalate", action="store_true", help="flag needs-human on GitHub instead of pausing for orchestrator answers")
@@ -649,6 +692,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg["autopilot_runner"] = a.runner
     if a.model:
         cfg["autopilot_model"] = a.model
+    if a.effort:
+        cfg["autopilot_effort"] = a.effort
+    if a.max_budget_usd is not None and a.max_budget_usd > 0:
+        cfg["autopilot_max_budget_usd"] = str(a.max_budget_usd)
     if a.low_token:
         cfg["token_profile"] = "low"
         cfg["token_profile_explicit"] = "true"

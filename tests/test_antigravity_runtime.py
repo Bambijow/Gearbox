@@ -588,6 +588,124 @@ class WorkerEndToEndTests(unittest.TestCase):
             self.assertEqual(parsed["additionalProperties"], raw["additionalProperties"], role)
             self.assertEqual(schema_arg, json.dumps(parsed, separators=(",", ":")), role)
 
+    def test_claude_worker_unhobbling_flags_clock_and_harness_issue_reporting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            _init_git_repo(repo)
+            captured_args = root / "captured_args.json"
+            fake_claude = _make_executable(
+                root / "fake_claude.py",
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(captured_args)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n"
+                "out = {\n"
+                "  'is_error': False, 'subtype': 'success', 'num_turns': 4, 'stop_reason': 'end_turn',\n"
+                "  'total_cost_usd': 0.08, 'usage': {'input_tokens': 500, 'output_tokens': 120},\n"
+                "  'structured_output': {\n"
+                "    'status': 'success', 'summary': 'clean diff', 'findings': [],\n"
+                "    'verification_gaps': [], 'residual_risks': [],\n"
+                "    'harness_issues': [{'category': 'missing_file', 'summary': 'diff.patch absent', 'suggestion': 'write diff before review'}]\n"
+                "  }\n"
+                "}\n"
+                "print(json.dumps(out))\n",
+            )
+            prompt = root / "review-prompt.txt"
+            prompt.write_text("Review the change.", encoding="utf-8")
+            result = root / "review-result.json"
+            run_dir = root / "run"
+
+            proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "claude_review_worker.py"),
+                    "--role", "review", "--model-tier", "deep", "--effort", "xhigh",
+                    "--max-budget-usd", "2.5", "--timeout", "420",
+                    "--worktree", str(repo), "--prompt", str(prompt), "--result", str(result),
+                    "--claude-bin", str(fake_claude), "--run-dir", str(run_dir), "--dispatch-id", "rev-1",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            argv = json.loads(captured_args.read_text(encoding="utf-8"))
+            self.assertEqual(argv[argv.index("--effort") + 1], "xhigh")
+            self.assertEqual(argv[argv.index("--max-turns") + 1], "25")
+            self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "2.5")
+            self.assertEqual(argv[argv.index("--permission-mode") + 1], "plan")
+            self.assertEqual(argv[argv.index("--permission-prompts") + 1], "none")
+            self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep")
+            self.assertIn("--disable-slash-commands", argv)
+            self.assertIn("--exclude-dynamic-system-prompt-sections", argv)
+            self.assertIn("--strict-mcp-config", argv)
+            sys_prompt = argv[argv.index("--append-system-prompt") + 1]
+            self.assertIn("max_turns=25", sys_prompt)
+            self.assertIn("wall_timeout=420s", sys_prompt)
+            self.assertIn("max_budget_usd=$2.5", sys_prompt)
+            self.assertIn("harness_issues", sys_prompt)
+            for booster in ("IMPORTANT", "MUST", "CRITICAL"):
+                self.assertNotIn(booster, sys_prompt)
+            # Live elapsed-time clock hook was attached via --settings
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            self.assertIn("PostToolUse", settings["hooks"])
+
+            # Meta and persistent harness-reports.jsonl recorded cleanly
+            meta = json.loads(result.with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["effort"], "xhigh")
+            self.assertEqual(meta["pacing"], "thorough")
+            self.assertEqual(meta["max_turns"], 25)
+            self.assertEqual(meta["timeout_seconds"], 420)
+            self.assertEqual(meta["max_budget_usd"], 2.5)
+            self.assertTrue(meta["time_clock"])
+            self.assertEqual(meta["num_turns"], 4)
+            self.assertEqual(meta["harness_issue_count"], 1)
+
+            reports = [
+                json.loads(line)
+                for line in (run_dir / "harness-reports.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["issue"]["category"], "missing_file")
+            self.assertEqual(reports[0]["effort"], "xhigh")
+
+            # Error envelope still records usage/cost telemetry in usage.json
+            err_claude = _make_executable(
+                root / "err_claude.py",
+                f"#!{sys.executable}\n"
+                "import json\n"
+                "print(json.dumps({'is_error': True, 'subtype': 'error_max_turns', 'total_cost_usd': 0.12, 'usage': {'input_tokens': 900, 'output_tokens': 200}}))\n",
+            )
+            err_proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "claude_review_worker.py"),
+                    "--role", "review", "--model-tier", "standard", "--no-time-clock",
+                    "--worktree", str(repo), "--prompt", str(prompt), "--result", str(root / "err-res.json"),
+                    "--claude-bin", str(err_claude), "--run-dir", str(run_dir), "--dispatch-id", "rev-err",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(err_proc.returncode, 7)
+            self.assertIn("error_max_turns", err_proc.stderr)
+            usage = json.loads((run_dir / "usage.json").read_text(encoding="utf-8"))
+            err_items = [i for i in usage["items"] if i["dispatch_id"] == "rev-err"]
+            self.assertEqual(len(err_items), 1)
+            self.assertEqual(err_items[0]["outcome"], "failure")
+            self.assertEqual(err_items[0]["reported_cost_usd"], 0.12)
+
+            # Isolated -I clock-tick hook works even with a hostile json.py in cwd
+            hostile_cwd = root / "hostile"
+            hostile_cwd.mkdir()
+            (hostile_cwd / "json.py").write_text('raise RuntimeError("hijacked")\n', encoding="utf-8")
+            cstate = root / "clock.json"
+            cstate.write_text(json.dumps({"started_at": 1000.0, "timeout_seconds": 300, "max_turns": 25, "tool_calls": 0}), encoding="utf-8")
+            tick = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "scripts" / "claude_review_worker.py"), "--clock-tick", "--clock-state", str(cstate)],
+                cwd=hostile_cwd, capture_output=True, text=True, check=True,
+            )
+            tick_out = json.loads(tick.stdout)
+            self.assertEqual(tick_out["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+            self.assertIn("[harness-clock]", tick_out["hookSpecificOutput"]["additionalContext"])
+
     def test_gemini_worker_ship_settings_and_parse_response_fallbacks(self):
         ship_cmd = gemini_worker.command(
             "agy", "ship changes", "gemini-4-neon-medium", Path("/tmp/schema.json"), "auto", kind="ship"

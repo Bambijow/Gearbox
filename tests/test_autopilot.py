@@ -394,6 +394,28 @@ class EscalationTests(unittest.TestCase):
             self.assertEqual(ans, {"q1": "from-file", "q2": "a=b=c"})
             self.assertEqual(resp, "file note")
 
+    def test_claude_child_command_forwards_effort_budget_cache_and_resource_signals(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            cfg = dict(ap.DEFAULTS)
+            cfg.update({
+                "autopilot_runner": "claude",
+                "autopilot_model": "claude-opus-5-5",
+                "autopilot_effort": "high",
+                "autopilot_max_budget_usd": "4.5",
+            })
+            pilot = ap.Autopilot(repo, cfg, lambda a, c, t=None: (0, "", ""), lambda s: None, repo / "logs")
+            cmd = pilot.build_child_command("/gearbox:issue 7 --auto --ship --follow-pr", timeout=1800)
+            self.assertEqual(cmd[:3], ["claude", "-p", "/gearbox:issue 7 --auto --ship --follow-pr"])
+            self.assertIn("--exclude-dynamic-system-prompt-sections", cmd)
+            self.assertEqual(cmd[cmd.index("--model") + 1], "claude-opus-5-5")
+            self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+            self.assertEqual(cmd[cmd.index("--max-budget-usd") + 1], "4.5")
+            sys_prompt = cmd[cmd.index("--append-system-prompt") + 1]
+            self.assertIn("wall_timeout=1800s", sys_prompt)
+            self.assertIn("max_budget_usd=$4.5", sys_prompt)
+            self.assertIn("effort=high", sys_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

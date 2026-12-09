@@ -40,6 +40,41 @@
       "items": {
         "type": "string"
       }
+    },
+    "harness_issues": {
+      "type": "array",
+      "description": "Optional reports of task, context, tool, permission, or environment problems observed during this unattended run.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "missing_file",
+              "context_gap",
+              "tool_error",
+              "permission_denied",
+              "resource_limit",
+              "environment",
+              "other"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "suggestion": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "category",
+          "summary"
+        ]
+      }
     }
   },
   "required": [

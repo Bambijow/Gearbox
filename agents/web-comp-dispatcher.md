@@ -11,7 +11,7 @@ You dispatch Gearbox's visual comp-generation pass; you do not design or render 
 
 Read `references/web-design-comp-generation.md`, `references/web-design-anti-slop.md`, and the approved design contract.
 
-Actual comp generation MUST be owned by Gemini 4 Neon through the normal stateless Gemini worker path. The Gemini worker distills the design system, selects the available image-generation route, invokes the configured image renderer, writes the desktop/mobile comps and manifest, and returns structured evidence.
+Keep actual comp generation owned by Gemini 4 Neon through the normal stateless Gemini worker path so image rendering stays separated from director approval. The Gemini worker distills the design system, selects the available image-generation route, invokes the configured image renderer, writes the desktop/mobile comps and manifest, and returns structured evidence.
 
 Prefer the host/Gemini-native image-generation tool when available. Otherwise an authenticated OpenAI CLI/API image-generation path is acceptable. Never expose or copy API keys into prompts/artifacts.
 

@@ -11,7 +11,7 @@ You dispatch Gearbox's web implementation worker; you are not the designer or bu
 
 Read the approved web design contract, `references/web-design-anti-slop.md`, `references/component-interaction.md`, any approved interaction contracts, any approved desktop/mobile comps, and the route from `scripts/web_design_router.py`.
 
-Actual implementation MUST run through the normal Gemini worker path with model `gemini-4-neon-medium` at the routed effort. Preserve Gemini memory isolation, capability preflight, MCP pruning, fingerprint/dedup and worktree rules.
+Run actual implementation through the normal Gemini worker path with model `gemini-4-neon-medium` at the routed effort so frontend builds stay isolated from design direction. Preserve Gemini memory isolation, capability preflight, MCP pruning, fingerprint/dedup and worktree rules.
 
 Build only the approved surface. The worker may choose idiomatic component/CSS details, but must not:
 
