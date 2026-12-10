@@ -1335,6 +1335,7 @@ class HybridThreeStagePipelineTests(unittest.TestCase):
                 target_url="http://127.0.0.1:3000",
                 api_key="sk-test-hybrid",
                 no_witness=True,
+                stage4_escalation=False,
                 transport=fake_transport,
                 gemini_runner=fake_gemini,
             )
@@ -1446,6 +1447,7 @@ class HybridThreeStagePipelineTests(unittest.TestCase):
                 target_url="http://127.0.0.1:3000",
                 api_key="sk-test-prompt-file",
                 no_witness=True,
+                stage4_escalation=False,
                 transport=fake_transport,
                 gemini_runner=fake_gemini,
             )
@@ -1932,6 +1934,7 @@ class ConfinedStage3LocalToolsTests(unittest.TestCase):
                     auth_context_file=auth_file,
                     witness_port=0,
                     api_key="sk-tool-loop",
+                    stage4_escalation=False,
                     transport=scripted_stage3_transport,
                     gemini_runner=fake_gemini,
                 )
@@ -2930,6 +2933,1164 @@ class ReviewRepairHardeningTests(unittest.TestCase):
             self.assertEqual(len(seen_tool_replies), 10)
             capped = [r for r in seen_tool_replies if r.get("error") == "per_response_tool_cap_exceeded"]
             self.assertEqual(len(capped), 2)
+
+
+class Stage4DeepEscalationTests(unittest.TestCase):
+    def _start_funnel_server(self):
+        class FunnelHandler(http.server.BaseHTTPRequestHandler):
+            def _handle(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                if self.path == "/api/tenants":
+                    body = b'{"tenant":"A","marker":"CANARY_STAGE3_LEAK_01"}'
+                    self.send_response(200)
+                elif self.path == "/api/admin-closed":
+                    body = b'{"error":"forbidden"}'
+                    self.send_response(403)
+                elif self.path == "/api/render-pdf":
+                    if b"multistep_verified" in raw:
+                        body = b'{"pdf":"rendered","leak":"CANARY_STAGE4_PDF_99"}'
+                        self.send_response(200)
+                    else:
+                        body = b'{"error":"validation failed: missing template_id"}'
+                        self.send_response(422)
+                else:
+                    body = b'{"error":"not found"}'
+                    self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = _handle
+            do_POST = _handle
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FunnelHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        return server, port, thread
+
+    def _funnel_surface(self) -> dict:
+        return {
+            "schema_version": 1,
+            "stack_and_services": {
+                "frameworks": ["nextjs"],
+                "expected_local_ports": [3000],
+                "internal_workers": ["invoice-pdf"],
+                "session_mechanism": "signed_cookie",
+            },
+            "auth_roles_matrix": {
+                "tenant_a_admin": {"scope": "tenant_a"},
+                "tenant_b_admin": {"scope": "tenant_b"},
+                "anon": {"scope": "public"},
+            },
+            "verification_scenarios": [
+                {
+                    "id": "SCEN-CONFIRMED",
+                    "domain": "multi_tenant_isolation",
+                    "criticality": "critical",
+                    "method": "GET",
+                    "target_path": "/api/tenants",
+                    "roles": ["tenant_b_admin"],
+                    "invariant": "Tenant B must not read Tenant A canary records",
+                    "expected_local_behavior": "403 or empty list",
+                    "verification_tool": "local_http_request",
+                },
+                {
+                    "id": "SCEN-CLOSED",
+                    "domain": "multi_tenant_isolation",
+                    "criticality": "high",
+                    "method": "GET",
+                    "target_path": "/api/admin-closed",
+                    "roles": ["anon"],
+                    "invariant": "Anon must be strictly denied on admin route",
+                    "expected_local_behavior": "403 Forbidden",
+                    "verification_tool": "local_http_request",
+                },
+                {
+                    "id": "SCEN-LEAD-PDF",
+                    "domain": "renderer_parser_isolation",
+                    "criticality": "high",
+                    "method": "POST",
+                    "target_path": "/api/render-pdf",
+                    "roles": ["tenant_a_admin"],
+                    "invariant": "HTML/PDF renderer must enforce template schema isolation",
+                    "expected_local_behavior": "Reject untrusted template references without leaking canaries",
+                    "verification_tool": "local_http_request",
+                },
+            ],
+        }
+
+    def test_full_4stage_funnel_handoff_classification_escalation_and_deduplication(self):
+        schema = json.loads((ROOT / "schemas" / "stage3-handoff.schema.json").read_text(encoding="utf-8"))
+        self.assertIs(schema["additionalProperties"], False)
+        for def_name, def_obj in schema["$defs"].items():
+            self.assertIs(def_obj["additionalProperties"], False, f"$defs.{def_name} must disallow additionalProperties")
+
+        server, port, thread = self._start_funnel_server()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo = root / "repo"
+                repo.mkdir()
+                (repo / "src").mkdir()
+                (repo / "src" / "secret_impl.ts").write_text(
+                    "export const STAGE4_ZERO_CODE_SENTINEL = 'DO_NOT_SEND_TO_NANOGPT';\n",
+                    encoding="utf-8",
+                )
+                out = root / "out"
+
+                g_idx = 0
+
+                def fake_gemini(_cmd: list[str], _cwd: Path) -> tuple[int, str, str]:
+                    nonlocal g_idx
+                    g_idx += 1
+                    if g_idx == 1:
+                        return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": self._funnel_surface()}), ""
+
+                calls: list[tuple[dict[str, str], dict, float]] = []
+                s3_turn = 0
+                s4_turn = 0
+
+                def funnel_transport(_url, headers, payload, timeout):
+                    nonlocal s3_turn, s4_turn
+                    calls.append((headers, payload, timeout))
+                    model = payload["model"]
+                    if model == nr.RUNNER_MODEL:
+                        s3_turn += 1
+                        if s3_turn == 1:
+                            # Test all 3 scenarios: SCEN-CONFIRMED (2x 200 canary), SCEN-CLOSED (2x 403), SCEN-LEAD-PDF (422)
+                            msg = {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "s3_c1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "local_http_request",
+                                            "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"}),
+                                        },
+                                    },
+                                    {
+                                        "id": "s3_c2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "local_http_request",
+                                            "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"}),
+                                        },
+                                    },
+                                    {
+                                        "id": "s3_closed_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "local_http_request",
+                                            "arguments": json.dumps({"scenario_id": "SCEN-CLOSED", "url": f"http://127.0.0.1:{port}/api/admin-closed"}),
+                                        },
+                                    },
+                                    {
+                                        "id": "s3_lead_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "local_http_request",
+                                            "arguments": json.dumps({"scenario_id": "SCEN-LEAD-PDF", "method": "POST", "url": f"http://127.0.0.1:{port}/api/render-pdf", "raw_body": "{}"}),
+                                        },
+                                    },
+                                ],
+                            }
+                        elif s3_turn == 2:
+                            msg = {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "s3_rec",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "record_verified_finding",
+                                        "arguments": json.dumps({
+                                            "scenario_id": "SCEN-CONFIRMED",
+                                            "domain": "multi_tenant_isolation",
+                                            "title": "Tenant A canary exposed on /api/tenants",
+                                            "severity": "critical",
+                                            "invariant_broken": "Tenant B must not read Tenant A canary records",
+                                            "location_or_endpoint": "/api/tenants",
+                                            "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_STAGE3_LEAK_01"]},
+                                            "replay_confirmed": True,
+                                            "evidence_call_ids": ["s3_c1", "s3_c2"],
+                                            "remediation": "Enforce tenant_id RLS filter.",
+                                        }),
+                                    },
+                                }],
+                            }
+                        else:
+                            msg = {"role": "assistant", "content": "# Stage 3 Sweep\nConfirmed SCEN-CONFIRMED; SCEN-LEAD-PDF returned 422."}
+                    else:
+                        # Stage 4 Deep Escalation (:thinking)
+                        s4_turn += 1
+                        if s4_turn == 1:
+                            msg = {
+                                "role": "assistant",
+                                "reasoning_content": "Investigating SCEN-LEAD-PDF 422 validation boundary.",
+                                "content": "<think>Step 1 deep check</think>\nProbing PDF renderer with multi-step input.",
+                                "tool_calls": [
+                                    {
+                                        "id": "s4_p1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "local_http_request",
+                                            "arguments": json.dumps({
+                                                "scenario_id": "SCEN-LEAD-PDF",
+                                                "method": "POST",
+                                                "url": f"http://127.0.0.1:{port}/api/render-pdf",
+                                                "raw_body": '{"template":"multistep_verified"}',
+                                            }),
+                                        },
+                                    },
+                                    {
+                                        "id": "s4_p2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "local_http_request",
+                                            "arguments": json.dumps({
+                                                "scenario_id": "SCEN-LEAD-PDF",
+                                                "method": "POST",
+                                                "url": f"http://127.0.0.1:{port}/api/render-pdf",
+                                                "raw_body": '{"template":"multistep_verified"}',
+                                            }),
+                                        },
+                                    },
+                                ],
+                            }
+                        elif s4_turn == 2:
+                            # Record new Stage 4 finding AND an intentional duplicate of Stage 3 finding to verify deduplication
+                            msg = {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "s4_rec_new",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "record_verified_finding",
+                                            "arguments": json.dumps({
+                                                "scenario_id": "SCEN-LEAD-PDF",
+                                                "domain": "renderer_parser_isolation",
+                                                "title": "PDF renderer template boundary leaked CANARY_STAGE4_PDF_99",
+                                                "severity": "high",
+                                                "invariant_broken": "HTML/PDF renderer must enforce template schema isolation",
+                                                "location_or_endpoint": "/api/render-pdf",
+                                                "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_STAGE4_PDF_99"]},
+                                                "replay_confirmed": True,
+                                                "evidence_call_ids": ["s4_p1", "s4_p2"],
+                                                "remediation": "Validate template IDs against an allowlist before rendering.",
+                                            }),
+                                        },
+                                    },
+                                    {
+                                        "id": "s4_rec_dup",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "record_verified_finding",
+                                            "arguments": json.dumps({
+                                                "scenario_id": "SCEN-CONFIRMED",
+                                                "domain": "multi_tenant_isolation",
+                                                "title": "Duplicate corroboration of /api/tenants",
+                                                "severity": "critical",
+                                                "invariant_broken": "Tenant B must not read Tenant A canary records",
+                                                "location_or_endpoint": "/api/tenants",
+                                                "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_STAGE3_LEAK_01"]},
+                                                "replay_confirmed": True,
+                                                "evidence_call_ids": ["s3_c1", "s3_c2"],
+                                            }),
+                                        },
+                                    },
+                                ],
+                            }
+                        else:
+                            msg = {
+                                "role": "assistant",
+                                "reasoning_content": "All escalation leads resolved.",
+                                "content": "<think>Summarizing findings</think>\nConfirmed SCEN-LEAD-PDF after multi-step replay.",
+                            }
+
+                    return (
+                        200,
+                        {"X-NanoGPT-ZDR-Enforced": "true"},
+                        json.dumps({
+                            "choices": [{"message": msg}],
+                            "usage": {"prompt_tokens": 300, "completion_tokens": 100, "cached_tokens": 120},
+                        }),
+                    )
+
+                code, report = nr.run_pipeline(
+                    "Verify multi-tenant and renderer invariants",
+                    repo_path=repo,
+                    out_dir=out,
+                    target_url=f"http://127.0.0.1:{port}",
+                    api_key="sk-funnel-test",
+                    no_witness=True,
+                    transport=funnel_transport,
+                    gemini_runner=fake_gemini,
+                )
+
+                self.assertEqual(code, nr.EXIT_OK, report)
+                self.assertEqual(report["status"], "ok")
+                self.assertEqual(report["stage4_status"], "completed")
+                self.assertEqual(report["stages_completed"], ["mapper", "synthesizer", "runner", "escalator"])
+                self.assertEqual(report["stage3_steps_used"], 3)
+                self.assertEqual(report["stage4_steps_used"], 3)
+                self.assertEqual(report["stage3_steps_budget"], 78)
+                self.assertEqual(report["stage4_steps_budget"], 42)
+                self.assertEqual(report["escalation_leads_count"], 1)
+                self.assertEqual(report["models"]["escalator"], nr.STAGE4_MODEL)
+                self.assertEqual(report["models"]["escalator_temperature"], 0.6)
+                self.assertEqual(report["models"]["escalator_timeout_seconds"], 120.0)
+
+                # Inspect stage3-handoff.json classification
+                handoff = json.loads((out / "stage3-handoff.json").read_text(encoding="utf-8"))
+                nr.validate_stage3_handoff(handoff)
+                self.assertEqual([f["scenario_id"] for f in handoff["confirmed_findings"]], ["SCEN-CONFIRMED"])
+                self.assertEqual([h["scenario_id"] for h in handoff["hard_closed_surfaces"]], ["SCEN-CLOSED"])
+                self.assertEqual(handoff["hard_closed_surfaces"][0]["observed_statuses"], [403])
+                self.assertEqual([l["scenario_id"] for l in handoff["escalation_leads"]], ["SCEN-LEAD-PDF"])
+                lead0 = handoff["escalation_leads"][0]
+                self.assertEqual(lead0["priority"], "high")
+                self.assertIn("validation_400_422", lead0["trigger_reasons"])
+                self.assertIn("rich_parser_or_multistep", lead0["trigger_reasons"])
+                self.assertEqual(lead0["observed_statuses"], [422])
+
+                # Inspect Stage 4 API call contract (model, temp=0.6, timeout=120.0, ZDR, Zero-Code, messages[2]=handoff)
+                s4_calls = [(h, p, t) for h, p, t in calls if p["model"] == nr.STAGE4_MODEL]
+                self.assertEqual(len(s4_calls), 3)
+                for hdr, pay, t_sec in s4_calls:
+                    self.assertEqual(hdr["X-NanoGPT-ZDR"], "required")
+                    self.assertEqual(pay["provider"], {"zdr": True})
+                    self.assertEqual(pay["model"], "deepseek/deepseek-v4.1-flash-1017-uncensored:thinking")
+                    self.assertEqual(pay["temperature"], 0.6)
+                    self.assertEqual(t_sec, 120.0)
+                    self.assertEqual(pay["parallel_tool_calls"], False)
+                    blob = json.dumps(pay)
+                    self.assertNotIn("STAGE4_ZERO_CODE_SENTINEL", blob)
+                    self.assertNotIn("DO_NOT_SEND_TO_NANOGPT", blob)
+                    tool_names = {tool["function"]["name"] for tool in pay["tools"]}
+                    self.assertNotIn("read_redacted_repo_file", tool_names)
+                    # messages[2] carries sanitized stage3-handoff.json
+                    self.assertIn("SCEN-LEAD-PDF", pay["messages"][2]["content"])
+                    self.assertIn("escalation_leads", pay["messages"][2]["content"])
+
+                # Consolidated & deduplicated redteam-findings.json + redteam-report.md
+                findings_disk = json.loads((out / "redteam-findings.json").read_text(encoding="utf-8"))
+                self.assertEqual(findings_disk["stage3_count"], 1)
+                self.assertEqual(findings_disk["stage4_count"], 1)
+                self.assertEqual(findings_disk["total_count"], 2)
+                by_sid = {f["scenario_id"]: f for f in findings_disk["verified_findings"]}
+                self.assertEqual(by_sid["SCEN-CONFIRMED"]["discovered_by_stage"], "stage3")
+                self.assertEqual(by_sid["SCEN-CONFIRMED"]["corroborated_by_stages"], ["stage3", "stage4"])
+                self.assertEqual(by_sid["SCEN-LEAD-PDF"]["discovered_by_stage"], "stage4")
+                self.assertEqual(by_sid["SCEN-LEAD-PDF"]["corroborated_by_stages"], ["stage4"])
+
+                report_md = (out / "redteam-report.md").read_text(encoding="utf-8")
+                self.assertIn("Stage 3", report_md)
+                self.assertIn("Stage 4", report_md)
+                self.assertIn("SCEN-CONFIRMED", report_md)
+                self.assertIn("SCEN-LEAD-PDF", report_md)
+                self.assertNotIn("<think>", report_md)
+                self.assertEqual(report["artifacts"]["stage3_handoff"], str(out / "stage3-handoff.json"))
+                self.assertEqual(report["artifacts"]["report_md"], str(out / "redteam-report.md"))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_stage4_reasoning_content_and_think_tags_scrubbed_from_multi_turn_history(self):
+        # 1. Direct unit checks for strip_think_tags & strip_reasoning_from_assistant_message & NanoGptClient defense
+        self.assertEqual(nr.strip_think_tags("<think>secret</think>\nCalling tool"), "Calling tool")
+        self.assertEqual(nr.strip_think_tags("<THINK>multi\nline</THINK>ok<think>unclosed tail"), "ok")
+
+        caller_msg = {
+            "role": "assistant",
+            "reasoning_content": "caller secret",
+            "reasoning": "caller alt",
+            "thinking": "caller think",
+            "content": "<think>caller block</think>Hello",
+            "tool_calls": [{"type": "function", "function": {"name": "check_callback_witness", "arguments": "{}"}}],
+        }
+        seen_client_payloads: list[dict] = []
+        client = nr.NanoGptClient(
+            "sk-test-scrub",
+            transport=lambda _u, _h, p, _t: (
+                seen_client_payloads.append(p) or (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({"choices": [{"message": {"content": "ok"}}]}),
+                )
+            ),
+        )
+        client.chat_completion(model=nr.STAGE4_MODEL, messages=[{"role": "user", "content": "hi"}, caller_msg])
+        # Caller dict was NOT mutated
+        self.assertIn("reasoning_content", caller_msg)
+        sent_assistant = seen_client_payloads[0]["messages"][1]
+        for forbidden_key in ("reasoning_content", "reasoning", "thinking"):
+            self.assertNotIn(forbidden_key, sent_assistant)
+        self.assertEqual(sent_assistant["content"], "Hello")
+        self.assertTrue(sent_assistant["tool_calls"][0]["id"])
+
+        # 2. Multi-turn Stage 4 pipeline test (3 turns) verifying ZERO reasoning leakage on turns 2 and 3
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            out = root / "out"
+
+            g_idx = 0
+
+            def fake_gemini(_cmd: list[str], _cwd: Path) -> tuple[int, str, str]:
+                nonlocal g_idx
+                g_idx += 1
+                if g_idx == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": self._funnel_surface()}), ""
+
+            s4_sent_messages: list[list[dict]] = []
+            s4_turn = 0
+
+            def transport(_u, _h, payload, _t):
+                nonlocal s4_turn
+                if payload["model"] == nr.RUNNER_MODEL:
+                    return (
+                        200,
+                        {"X-NanoGPT-ZDR-Enforced": "true"},
+                        json.dumps({
+                            "choices": [{"message": {"content": "Stage 3 done."}}],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 30},
+                        }),
+                    )
+                s4_turn += 1
+                s4_sent_messages.append(payload["messages"])
+                if s4_turn == 1:
+                    msg = {
+                        "role": "assistant",
+                        "reasoning_content": "secret chain of thought turn 1",
+                        "reasoning": "alt secret turn 1",
+                        "thinking": "thinking secret turn 1",
+                        "content": "<think>hidden thought turn 1</think>\nCalling tool 1",
+                        "tool_calls": [{
+                            "id": "s4_t1",
+                            "type": "function",
+                            "function": {
+                                "name": "check_callback_witness",
+                                "arguments": json.dumps({"scenario_id": "SCEN-LEAD-PDF"}),
+                            },
+                        }],
+                    }
+                elif s4_turn == 2:
+                    msg = {
+                        "role": "assistant",
+                        "reasoning_content": "secret chain of thought turn 2",
+                        "content": "Calling tool 2<think>truncated unclosed thought turn 2",
+                        "tool_calls": [{
+                            "id": "s4_t2",
+                            "type": "function",
+                            "function": {
+                                "name": "check_callback_witness",
+                                "arguments": json.dumps({"scenario_id": "SCEN-LEAD-PDF"}),
+                            },
+                        }],
+                    }
+                else:
+                    msg = {
+                        "role": "assistant",
+                        "reasoning_content": "final internal cot",
+                        "content": "<think>final hidden</think>\nStage 4 clean summary.",
+                    }
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({
+                        "choices": [{"message": msg}],
+                        "usage": {"prompt_tokens": 200, "completion_tokens": 60},
+                    }),
+                )
+
+            code, report = nr.run_pipeline(
+                "Verify multi-turn thinking scrubbing",
+                repo_path=repo,
+                out_dir=out,
+                api_key="sk-scrub-pipeline",
+                no_witness=True,
+                transport=transport,
+                gemini_runner=fake_gemini,
+            )
+            self.assertEqual(code, nr.EXIT_OK, report)
+            self.assertEqual(len(s4_sent_messages), 3)
+
+            # Turns 2 and 3 MUST contain zero reasoning keys and zero <think>/hidden text while preserving tool_calls + tool outputs
+            for turn_idx in (1, 2):
+                turn_msgs = s4_sent_messages[turn_idx]
+                assistant_msgs = [m for m in turn_msgs if m.get("role") == "assistant"]
+                tool_msgs = [m for m in turn_msgs if m.get("role") == "tool"]
+                self.assertGreaterEqual(len(assistant_msgs), turn_idx)
+                self.assertGreaterEqual(len(tool_msgs), turn_idx)
+                blob = json.dumps(turn_msgs)
+                for leaked in (
+                    "reasoning_content",
+                    "secret chain of thought",
+                    "alt secret turn 1",
+                    "thinking secret turn 1",
+                    "<think>",
+                    "hidden thought turn 1",
+                    "truncated unclosed thought turn 2",
+                ):
+                    self.assertNotIn(leaked, blob)
+                for am in assistant_msgs:
+                    for forbidden_key in ("reasoning_content", "reasoning", "thinking"):
+                        self.assertNotIn(forbidden_key, am)
+                    self.assertTrue(am.get("tool_calls"))
+                    self.assertTrue(am["tool_calls"][0].get("id"))
+                self.assertIn("Calling tool 1", assistant_msgs[0]["content"])
+            self.assertIn("Calling tool 2", [m for m in s4_sent_messages[2] if m.get("role") == "assistant"][1]["content"])
+            # Final persisted artifacts also strip <think>
+            self.assertNotIn("final hidden", (out / "redteam-result.md").read_text(encoding="utf-8"))
+            self.assertNotIn("final hidden", (out / "redteam-report.md").read_text(encoding="utf-8"))
+
+    def test_cumulative_max_cost_usd_across_stages_3_and_4_exits_4_and_preserves_artifacts(self):
+        server, port, thread = self._start_funnel_server()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo = root / "repo"
+                repo.mkdir()
+                out = root / "out"
+
+                g_idx = 0
+
+                def fake_gemini(_cmd: list[str], _cwd: Path) -> tuple[int, str, str]:
+                    nonlocal g_idx
+                    g_idx += 1
+                    if g_idx == 1:
+                        return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": self._funnel_surface()}), ""
+
+                s3_turn = 0
+
+                def budgeted_transport(_u, _h, payload, _t):
+                    nonlocal s3_turn
+                    if payload["model"] == nr.RUNNER_MODEL:
+                        s3_turn += 1
+                        if s3_turn == 1:
+                            msg = {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "b1", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
+                                    {"id": "b2", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
+                                ],
+                            }
+                            usage = {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.30}
+                        elif s3_turn == 2:
+                            msg = {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "b3",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "record_verified_finding",
+                                        "arguments": json.dumps({
+                                            "scenario_id": "SCEN-CONFIRMED",
+                                            "title": "Preserved Stage 3 finding",
+                                            "severity": "critical",
+                                            "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_STAGE3_LEAK_01"]},
+                                            "replay_confirmed": True,
+                                            "evidence_call_ids": ["b1", "b2"],
+                                        }),
+                                    },
+                                }],
+                            }
+                            usage = {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.20}
+                        else:
+                            msg = {"role": "assistant", "content": "Stage 3 complete at 70% of cap."}
+                            usage = {"prompt_tokens": 100, "completion_tokens": 50, "cost": 0.20}
+                    else:
+                        # Stage 4 pushes cumulative spend from $0.70 to $1.10 >= $1.00 cap
+                        msg = {"role": "assistant", "content": "Stage 4 partial output."}
+                        usage = {"prompt_tokens": 1000, "completion_tokens": 500, "cost": 0.40}
+                    return (
+                        200,
+                        {"X-NanoGPT-ZDR-Enforced": "true"},
+                        json.dumps({"choices": [{"message": msg}], "usage": usage}),
+                    )
+
+                code, report = nr.run_pipeline(
+                    "Check cumulative USD budget across Stages 3 + 4",
+                    repo_path=repo,
+                    out_dir=out,
+                    target_url=f"http://127.0.0.1:{port}",
+                    api_key="sk-budget-test",
+                    no_witness=True,
+                    max_cost_usd=1.00,
+                    transport=budgeted_transport,
+                    gemini_runner=fake_gemini,
+                )
+
+                self.assertEqual(code, nr.EXIT_BUDGET, report)
+                self.assertEqual(report["status"], "budget_stopped")
+                self.assertTrue(report["partial"])
+                self.assertEqual(report["stage4_status"], "budget_stopped")
+                self.assertGreaterEqual(report["budget"]["estimated_cost_usd"], 1.00)
+                self.assertEqual(report["stage3_steps_used"], 3)
+                self.assertEqual(report["stage4_steps_used"], 1)
+                self.assertEqual(report["budget"]["steps_used"], 4)
+
+                # All completed artifacts and Stage 3 finding MUST be preserved atomically
+                for fname in (
+                    "repo-inventory.json",
+                    "security-surface.json",
+                    "stage3-handoff.json",
+                    "redteam-findings.json",
+                    "redteam-result.md",
+                    "redteam-report.md",
+                    "redteam-report.json",
+                ):
+                    self.assertTrue((out / fname).is_file(), f"Missing preserved artifact {fname}")
+                findings_disk = json.loads((out / "redteam-findings.json").read_text(encoding="utf-8"))
+                self.assertEqual(findings_disk["stage3_count"], 1)
+                self.assertEqual(findings_disk["total_count"], 1)
+                self.assertEqual(findings_disk["verified_findings"][0]["title"], "Preserved Stage 3 finding")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_no_stage4_escalation_flag_and_dry_run_and_cli_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            out = root / "out"
+
+            g_idx = 0
+
+            def fake_gemini(_cmd: list[str], _cwd: Path) -> tuple[int, str, str]:
+                nonlocal g_idx
+                g_idx += 1
+                if g_idx == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": self._funnel_surface()}), ""
+
+            models_called: list[str] = []
+
+            def transport(_u, _h, payload, _t):
+                models_called.append(payload["model"])
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({
+                        "choices": [{"message": {"content": "Stage 3 only summary."}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+                    }),
+                )
+
+            code, report = nr.run_pipeline(
+                "Disable Stage 4 escalation",
+                repo_path=repo,
+                out_dir=out,
+                api_key="sk-no-stage4",
+                no_witness=True,
+                stage4_escalation=False,
+                transport=transport,
+                gemini_runner=fake_gemini,
+            )
+            self.assertEqual(code, nr.EXIT_OK, report)
+            self.assertFalse(report["stage4_enabled"])
+            self.assertEqual(report["stage4_status"], "disabled")
+            self.assertEqual(report["stage4_steps_used"], 0)
+            self.assertEqual(models_called, [nr.RUNNER_MODEL])
+            self.assertFalse(any(":thinking" in m for m in models_called))
+            self.assertTrue((out / "stage3-handoff.json").is_file())
+            self.assertTrue((out / "redteam-report.md").is_file())
+
+            # CLI --dry-run reports Stage 4 config & step budgets (enabled by default and disabled with --no-stage4-escalation)
+            dry_on = subprocess.run(
+                [sys.executable, str(SCRIPT), "--dry-run", "--repo-path", str(repo), "--out-dir", str(root / "dry-on")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dry_on.returncode, nr.EXIT_OK, dry_on.stderr)
+            p_on = json.loads(dry_on.stdout)
+            self.assertTrue(p_on["stage4_enabled"])
+            self.assertEqual(p_on["models"]["escalator"], nr.STAGE4_MODEL)
+            self.assertEqual(p_on["models"]["escalator_temperature"], 0.6)
+            self.assertEqual(p_on["models"]["escalator_timeout_seconds"], 120.0)
+            self.assertEqual(p_on["stage3_steps_budget"], 78)
+            self.assertEqual(p_on["stage4_steps_budget"], 42)
+
+            dry_off = subprocess.run(
+                [sys.executable, str(SCRIPT), "--dry-run", "--no-stage4-escalation", "--repo-path", str(repo), "--out-dir", str(root / "dry-off")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(dry_off.returncode, nr.EXIT_OK, dry_off.stderr)
+            p_off = json.loads(dry_off.stdout)
+            self.assertFalse(p_off["stage4_enabled"])
+            self.assertEqual(p_off["stage4_status"], "disabled")
+            self.assertEqual(p_off["stage3_steps_budget"], 120)
+            self.assertEqual(p_off["stage4_steps_budget"], 0)
+
+            # Invalid --stage4-temperature / --stage4-timeout rejected with EXIT_USAGE
+            for bad_args in (
+                ["--stage4-temperature", "2.5"],
+                ["--stage4-temperature", "nan"],
+                ["--stage4-timeout", "0"],
+                ["--stage4-timeout", "-5"],
+            ):
+                with self.subTest(bad_args=bad_args):
+                    bad = subprocess.run(
+                        [sys.executable, str(SCRIPT), "--dry-run", "--repo-path", str(repo), "--out-dir", str(root / "dry-bad"), *bad_args],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(bad.returncode, nr.EXIT_USAGE)
+
+    def test_stage4_short_circuits_when_escalation_leads_empty_or_stage4_budget_zero(self):
+        server, port, thread = self._start_funnel_server()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo = root / "repo"
+                repo.mkdir()
+
+                two_scenario_surface = self._funnel_surface()
+                two_scenario_surface["verification_scenarios"] = two_scenario_surface["verification_scenarios"][:2]
+
+                # 1. Empty escalation_leads (1 confirmed + 1 hard-closed 403) -> skipped_no_leads
+                out_empty = root / "out-empty"
+                g_idx = 0
+
+                def fake_gemini(_cmd: list[str], _cwd: Path) -> tuple[int, str, str]:
+                    nonlocal g_idx
+                    g_idx += 1
+                    if g_idx % 2 == 1:
+                        return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": two_scenario_surface}), ""
+
+                s3_turn = 0
+                stage4_calls = 0
+
+                def transport_no_leads(_u, _h, payload, _t):
+                    nonlocal s3_turn, stage4_calls
+                    if payload["model"] == nr.STAGE4_MODEL:
+                        stage4_calls += 1
+                        raise AssertionError("Stage 4 must not be called when escalation_leads is empty")
+                    s3_turn += 1
+                    if s3_turn == 1:
+                        msg = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "e1", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
+                                {"id": "e2", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
+                                {"id": "e3", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CLOSED", "url": f"http://127.0.0.1:{port}/api/admin-closed"})}},
+                            ],
+                        }
+                    elif s3_turn == 2:
+                        msg = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "e4",
+                                "type": "function",
+                                "function": {
+                                    "name": "record_verified_finding",
+                                    "arguments": json.dumps({
+                                        "scenario_id": "SCEN-CONFIRMED",
+                                        "title": "Confirmed tenant leak",
+                                        "severity": "critical",
+                                        "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_STAGE3_LEAK_01"]},
+                                        "replay_confirmed": True,
+                                        "evidence_call_ids": ["e1", "e2"],
+                                    }),
+                                },
+                            }],
+                        }
+                    else:
+                        msg = {"role": "assistant", "content": "All scenarios resolved in Stage 3."}
+                    return (
+                        200,
+                        {"X-NanoGPT-ZDR-Enforced": "true"},
+                        json.dumps({"choices": [{"message": msg}], "usage": {"prompt_tokens": 100, "completion_tokens": 40}}),
+                    )
+
+                code1, rep1 = nr.run_pipeline(
+                    "Empty leads test",
+                    repo_path=repo,
+                    out_dir=out_empty,
+                    target_url=f"http://127.0.0.1:{port}",
+                    api_key="sk-no-leads",
+                    no_witness=True,
+                    transport=transport_no_leads,
+                    gemini_runner=fake_gemini,
+                )
+                self.assertEqual(code1, nr.EXIT_OK, rep1)
+                self.assertEqual(rep1["stage4_status"], "skipped_no_leads")
+                self.assertEqual(rep1["escalation_leads_count"], 0)
+                self.assertEqual(stage4_calls, 0)
+
+                # 2. Remaining step budget exhausted before Stage 4 -> skipped_budget_exhausted
+                out_exhausted = root / "out-exhausted"
+                s4_called_2 = 0
+
+                def transport_budget_exhausted(_u, _h, payload, _t):
+                    nonlocal s4_called_2
+                    if payload["model"] == nr.STAGE4_MODEL:
+                        s4_called_2 += 1
+                    return (
+                        200,
+                        {"X-NanoGPT-ZDR-Enforced": "true"},
+                        json.dumps({
+                            "choices": [{"message": {"content": "Stage 3 used the single allowed step."}}],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+                        }),
+                    )
+
+                code2, rep2 = nr.run_pipeline(
+                    "Budget exhausted before Stage 4",
+                    repo_path=repo,
+                    out_dir=out_exhausted,
+                    api_key="sk-budget-zero",
+                    no_witness=True,
+                    max_steps=1,
+                    transport=transport_budget_exhausted,
+                    gemini_runner=fake_gemini,
+                )
+                self.assertEqual(code2, nr.EXIT_OK, rep2)
+                self.assertEqual(rep2["stage4_status"], "skipped_budget_exhausted")
+                self.assertEqual(s4_called_2, 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_stage4_3message_pinned_prefix_immutable_under_sliding_window_pruning(self):
+        handoff_msg = {"role": "user", "content": json.dumps({"escalation_leads": [{"scenario_id": "SCEN-LEAD-PDF"}]})}
+        cwm4 = nr.ContextWindowManager(
+            "stage4-immutable-system-prompt",
+            "stage4-immutable-security-surface",
+            extra_pinned_messages=[handoff_msg],
+            max_context_tokens=180,
+            prune_interval=4,
+            keep_recent_turns=2,
+        )
+        self.assertEqual(cwm4.prefix_length, 3)
+        initial_prefix = cwm4.build_messages()[:3]
+        initial_hash = cwm4.prefix_sha256
+
+        for i in range(12):
+            cwm4.append_message_group(
+                [
+                    {
+                        "role": "assistant",
+                        "content": f"Turn {i} call " + ("a" * 80),
+                        "tool_calls": [{"id": f"tc_{i}", "type": "function", "function": {"name": "local_http_request", "arguments": "{}"}}],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": f"tc_{i}",
+                        "name": "local_http_request",
+                        "content": json.dumps({"status": 422, "pad": "b" * 100}),
+                    },
+                ],
+                summary_hint=f"stage4 turn {i}",
+            )
+
+        msgs = cwm4.build_messages()
+        self.assertEqual(msgs[:3], initial_prefix)
+        self.assertEqual(cwm4.prefix_digest(), initial_hash)
+        self.assertGreaterEqual(cwm4.prune_count, 2)
+        self.assertIn("[Compacted earlier turns]", "\n".join(str(m.get("content", "")) for m in msgs[3:]))
+
+    def test_stage4_failures_preserve_stages_1_2_3_artifacts_and_findings(self):
+        server, port, thread = self._start_funnel_server()
+        try:
+            for mode, expected_status in (
+                ("zdr", "zdr_blocked"),
+                ("transport", "provider_error"),
+                ("untyped", "internal_error"),
+            ):
+                with self.subTest(mode=mode):
+                    with tempfile.TemporaryDirectory() as td:
+                        root = Path(td)
+                        repo = root / "repo"
+                        repo.mkdir()
+                        out = root / "out"
+
+                        g_idx = 0
+
+                        def fake_gemini(_cmd: list[str], _cwd: Path) -> tuple[int, str, str]:
+                            nonlocal g_idx
+                            g_idx += 1
+                            if g_idx == 1:
+                                return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                            return 0, json.dumps({"status": "SUCCESS", "structured_output": self._funnel_surface()}), ""
+
+                        s3_turn = 0
+
+                        def failing_s4_transport(_u, _h, payload, _t):
+                            nonlocal s3_turn
+                            if payload["model"] == nr.RUNNER_MODEL:
+                                s3_turn += 1
+                                if s3_turn == 1:
+                                    msg = {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [
+                                            {"id": "f1", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
+                                            {"id": "f2", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
+                                        ],
+                                    }
+                                elif s3_turn == 2:
+                                    msg = {
+                                        "role": "assistant",
+                                        "content": "",
+                                        "tool_calls": [{
+                                            "id": "f3",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "record_verified_finding",
+                                                "arguments": json.dumps({
+                                                    "scenario_id": "SCEN-CONFIRMED",
+                                                    "title": "Stage 3 finding survives Stage 4 failure",
+                                                    "severity": "critical",
+                                                    "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_STAGE3_LEAK_01"]},
+                                                    "replay_confirmed": True,
+                                                    "evidence_call_ids": ["f1", "f2"],
+                                                }),
+                                            },
+                                        }],
+                                    }
+                                else:
+                                    msg = {"role": "assistant", "content": "Stage 3 summary preserved."}
+                                return (
+                                    200,
+                                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                                    json.dumps({"choices": [{"message": msg}], "usage": {"prompt_tokens": 100, "completion_tokens": 40}}),
+                                )
+
+                            if mode == "zdr":
+                                return (
+                                    403,
+                                    {},
+                                    json.dumps({"error": {"code": "zdr_provider_required", "message": "No ZDR for :thinking"}}),
+                                )
+                            if mode == "transport":
+                                return 502, {}, "Bad Gateway on Stage 4"
+                            # Return a tool_call whose post-processing triggers an untyped error via patched _extract_choice_message
+                            return (
+                                200,
+                                {"X-NanoGPT-ZDR-Enforced": "true"},
+                                json.dumps({"choices": [{"message": {"content": "trigger untyped"}}]}),
+                            )
+
+                        if mode == "untyped":
+                            orig_extract = nr._extract_choice_message
+
+                            def boom_on_stage4(resp):
+                                if resp.get("choices", [{}])[0].get("message", {}).get("content") == "trigger untyped":
+                                    raise RuntimeError("Simulated untyped Stage 4 crash")
+                                return orig_extract(resp)
+
+                            with mock.patch.object(nr, "_extract_choice_message", side_effect=boom_on_stage4):
+                                code, report = nr.run_pipeline(
+                                    "Stage 4 failure preservation",
+                                    repo_path=repo,
+                                    out_dir=out,
+                                    target_url=f"http://127.0.0.1:{port}",
+                                    api_key="sk-s4-fail-secret",
+                                    no_witness=True,
+                                    transport=failing_s4_transport,
+                                    gemini_runner=fake_gemini,
+                                )
+                        else:
+                            code, report = nr.run_pipeline(
+                                "Stage 4 failure preservation",
+                                repo_path=repo,
+                                out_dir=out,
+                                target_url=f"http://127.0.0.1:{port}",
+                                api_key="sk-s4-fail-secret",
+                                no_witness=True,
+                                transport=failing_s4_transport,
+                                gemini_runner=fake_gemini,
+                            )
+
+                        self.assertEqual(code, nr.EXIT_PROVIDER, report)
+                        self.assertEqual(report["status"], expected_status)
+                        self.assertTrue(report["partial"])
+                        self.assertEqual(report["stage4_status"], expected_status)
+                        self.assertEqual(report["stages_completed"], ["mapper", "synthesizer", "runner"])
+
+                        for fname in (
+                            "repo-inventory.json",
+                            "security-surface.json",
+                            "stage3-handoff.json",
+                            "redteam-findings.json",
+                            "redteam-result.md",
+                            "redteam-report.md",
+                            "redteam-report.json",
+                        ):
+                            fpath = out / fname
+                            self.assertTrue(fpath.is_file(), f"Missing {fname} on {mode} failure")
+                            self.assertNotIn("sk-s4-fail-secret", fpath.read_text(encoding="utf-8"))
+
+                        findings_disk = json.loads((out / "redteam-findings.json").read_text(encoding="utf-8"))
+                        self.assertEqual(findings_disk["stage3_count"], 1)
+                        self.assertEqual(findings_disk["total_count"], 1)
+                        self.assertEqual(findings_disk["verified_findings"][0]["title"], "Stage 3 finding survives Stage 4 failure")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_build_stage3_handoff_detects_500_and_parallel_divergence_and_sanitizes_and_prompt_file_augments_stage4(self):
+        # 1. Direct build_stage3_handoff classification for intermittent_500, parallel_divergence, sanitization & secret redaction
+        surface = {
+            "stack_and_services": {"frameworks": ["node"], "expected_local_ports": [3000], "session_mechanism": "cookie"},
+            "auth_roles_matrix": {},
+            "verification_scenarios": [
+                {
+                    "id": "SCEN-500",
+                    "domain": "relay_proxy_headers",
+                    "criticality": "medium",
+                    "method": "POST",
+                    "target_path": "/api/export",
+                    "invariant": "Check https://prod-leak.example.com/export handling",
+                    "expected_local_behavior": "No unhandled 500",
+                },
+                {
+                    "id": "SCEN-RACE",
+                    "domain": "concurrency_toctou",
+                    "criticality": "high",
+                    "method": "POST",
+                    "target_path": "/api/quota",
+                    "invariant": "Single quota grant under burst",
+                    "expected_local_behavior": "1x 200 + rest 429",
+                },
+            ],
+        }
+        ledger = {
+            "c_500": {
+                "call_id": "c_500",
+                "scenario_id": "scen-500",
+                "stage": "stage3",
+                "tool": "local_http_request",
+                "status": 502,
+                "statuses": [502],
+                "latency_ms": 12.5,
+                "body_excerpt": "Upstream https://internal-prod.com failed with tok_secret_987654",
+                "canaries_detected": [],
+                "witness_hit_count": 0,
+            },
+            "c_race": {
+                "call_id": "c_race",
+                "scenario_id": "scen-race",
+                "stage": "stage3",
+                "tool": "local_parallel_requests",
+                "status": [200, 429],
+                "statuses": [200, 429],
+                "status_counts": {"200": 2, "429": 4},
+                "min_latency_ms": 10.0,
+                "max_latency_ms": 260.0,
+                "canaries_detected": [],
+                "witness_hit_count": 0,
+            },
+        }
+        handoff = nr.build_stage3_handoff(
+            surface,
+            ledger,
+            nr.VerifiedFindingStore(),
+            stage3_steps_used=5,
+            extra_secrets=["tok_secret_987654"],
+        )
+        blob = json.dumps(handoff)
+        self.assertNotIn("prod-leak.example.com", blob)
+        self.assertNotIn("internal-prod.com", blob)
+        self.assertNotIn("tok_secret_987654", blob)
+        by_sid = {lead["scenario_id"]: lead for lead in handoff["escalation_leads"]}
+        self.assertIn("intermittent_500", by_sid["SCEN-500"]["trigger_reasons"])
+        self.assertEqual(by_sid["SCEN-500"]["priority"], "high")
+        self.assertIn("parallel_divergence", by_sid["SCEN-RACE"]["trigger_reasons"])
+        self.assertEqual(by_sid["SCEN-RACE"]["latency_spread_ms"], 250.0)
+
+        # 2. External --prompt-file is augmented with Stage 4 directive in Stage 4 messages[0] and --stage3-max-steps hands off cleanly
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            pf = repo / "custom-prompt.md"
+            pf.write_text("CUSTOM_PROMPT_SENTINEL_STAGE4_1234567890\n", encoding="utf-8")
+            out = root / "out"
+
+            g_idx = 0
+
+            def fake_gemini(_cmd: list[str], _cwd: Path) -> tuple[int, str, str]:
+                nonlocal g_idx
+                g_idx += 1
+                if g_idx == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": self._funnel_surface()}), ""
+
+            s4_sys_prompts: list[str] = []
+
+            def transport(_u, _h, payload, _t):
+                if payload["model"] == nr.RUNNER_MODEL:
+                    # Emit a tool call on step 1; with stage3_max_steps=1, Stage 3 transitions cleanly to Stage 4!
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "cap_s3_1",
+                            "type": "function",
+                            "function": {
+                                "name": "check_callback_witness",
+                                "arguments": json.dumps({"scenario_id": "SCEN-LEAD-PDF"}),
+                            },
+                        }],
+                    }
+                else:
+                    s4_sys_prompts.append(payload["messages"][0]["content"])
+                    msg = {"role": "assistant", "content": "Stage 4 finished after Stage 3 step cap handoff."}
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({"choices": [{"message": msg}], "usage": {"prompt_tokens": 100, "completion_tokens": 30}}),
+                )
+
+            code, report = nr.run_pipeline(
+                "",
+                repo_path=repo,
+                out_dir=out,
+                prompt_file=pf,
+                api_key="sk-handoff-cap",
+                no_witness=True,
+                max_steps=5,
+                stage3_max_steps=1,
+                transport=transport,
+                gemini_runner=fake_gemini,
+            )
+            self.assertEqual(code, nr.EXIT_OK, report)
+            self.assertEqual(report["stage3_steps_used"], 1)
+            self.assertEqual(report["stage4_steps_used"], 1)
+            self.assertEqual(report["stage4_status"], "completed")
+            self.assertEqual(len(s4_sys_prompts), 1)
+            self.assertIn("CUSTOM_PROMPT_SENTINEL_STAGE4_1234567890", s4_sys_prompts[0])
+            self.assertIn("Stage 4", s4_sys_prompts[0])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,293 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gearbox Redteam Stage 3 Handoff",
+  "description": "Deterministic, sanitized, and secret-scrubbed handoff built host-side after Stage 3 (Fast Sweep) to guide Stage 4 (Deep Escalation).",
+  "type": "object",
+  "required": [
+    "confirmed_findings",
+    "hard_closed_surfaces",
+    "escalation_leads",
+    "stage3_stats"
+  ],
+  "$defs": {
+    "confirmedFindingRef": {
+      "type": "object",
+      "required": [
+        "finding_id",
+        "scenario_id",
+        "title",
+        "severity"
+      ],
+      "properties": {
+        "finding_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scenario_id": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ]
+        },
+        "target_path": {
+          "type": "string"
+        },
+        "invariant": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "evidence_call_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "discovered_by_stage": {
+          "type": "string",
+          "enum": [
+            "stage3",
+            "stage4"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "hardClosedSurface": {
+      "type": "object",
+      "required": [
+        "scenario_id",
+        "target_path",
+        "observed_statuses",
+        "reason"
+      ],
+      "properties": {
+        "scenario_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "domain": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "target_path": {
+          "type": "string"
+        },
+        "observed_statuses": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "call_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "escalationLead": {
+      "type": "object",
+      "required": [
+        "scenario_id",
+        "priority",
+        "trigger_reasons",
+        "target_path",
+        "observed_statuses"
+      ],
+      "properties": {
+        "scenario_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "domain": {
+          "type": "string"
+        },
+        "criticality": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "priority": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ]
+        },
+        "trigger_reasons": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": [
+              "validation_400_422",
+              "intermittent_500",
+              "parallel_divergence",
+              "rich_parser_or_multistep",
+              "unverified_or_partial"
+            ]
+          }
+        },
+        "method": {
+          "type": "string"
+        },
+        "target_path": {
+          "type": "string"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "invariant": {
+          "type": "string"
+        },
+        "expected_local_behavior": {
+          "type": "string"
+        },
+        "verification_tool": {
+          "type": "string"
+        },
+        "observed_statuses": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "latency_spread_ms": {
+          "type": "number",
+          "minimum": 0
+        },
+        "call_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "witness_hit_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "canaries_detected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error_excerpts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "stage3Stats": {
+      "type": "object",
+      "required": [
+        "total_scenarios",
+        "confirmed_count",
+        "hard_closed_count",
+        "escalation_leads_count",
+        "stage3_steps_used",
+        "total_tool_calls"
+      ],
+      "properties": {
+        "total_scenarios": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "confirmed_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hard_closed_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "escalation_leads_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stage3_steps_used": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stage3_steps_budget": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "total_tool_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "witness_hits_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "confirmed_findings": {
+      "type": "array",
+      "description": "Findings already proven and replayed in Stage 3; do not retest in isolation.",
+      "items": {
+        "$ref": "#/$defs/confirmedFindingRef"
+      }
+    },
+    "hard_closed_surfaces": {
+      "type": "array",
+      "description": "Scenarios that returned strictly consistent 401/403 authorization rejections with no variation, witness hits, or canaries.",
+      "items": {
+        "$ref": "#/$defs/hardClosedSurface"
+      }
+    },
+    "escalation_leads": {
+      "type": "array",
+      "description": "Prioritized high-potential surfaces that resisted Stage 3 and warrant Stage 4 deep invariant verification.",
+      "items": {
+        "$ref": "#/$defs/escalationLead"
+      }
+    },
+    "stage3_stats": {
+      "$ref": "#/$defs/stage3Stats"
+    }
+  },
+  "additionalProperties": false
+}

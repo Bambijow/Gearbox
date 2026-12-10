@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Strictly defensive, local-first 3-stage hybrid pipeline runner for Gearbox /redteam.
+"""Strictly defensive, local-first 4-stage hybrid pipeline runner for Gearbox /redteam.
 
-Default 3-stage hybrid mode (--planner gemini):
+Default 4-stage hybrid funnel (--planner gemini):
 - Stage 1 (Architecture Mapper): Gemini 4 Hydrogen (economy, read-only --mode plan) -> repo-inventory.json
 - Stage 2 (AppSec Surface Synthesizer): Gemini 4 Carbon High (frontier, read-only --mode plan) -> sanitized security-surface.json
-- Stage 3 (Dynamic Runner): NanoGPT deepseek/deepseek-v4.1-flash-1017-uncensored (no :thinking, temperature=0.2, ZDR fail-closed)
-  with Zero-Code-To-NanoGPT by default and strictly confined local-only verification tools.
+- Stage 3 (Fast Sweep): NanoGPT deepseek/deepseek-v4.1-flash-1017-uncensored (no :thinking, temperature=0.2, ZDR fail-closed)
+  with Zero-Code-To-NanoGPT by default, ~65% of step budget, strictly confined local-only tools -> stage3-handoff.json
+- Stage 4 (Deep Escalation): NanoGPT deepseek/deepseek-v4.1-flash-1017-uncensored:thinking (temperature=0.6, timeout=120s, ZDR fail-closed)
+  focused strictly on Stage 3 escalation leads (~35% remaining step budget, shared cumulative BudgetGuard, 3-message pinned prefix,
+  and strict reasoning_content / <think> multi-turn history scrubbing). Disable with --no-stage4-escalation.
 
 Backward-compatible 2-stage NanoGPT fallback (--planner nanogpt):
 - Stage 1 (redteam-planner): deepseek/deepseek-v4.1-flash-1017-uncensored:thinking
 - Stage 2 (redteam-implementer): deepseek/deepseek-v4.1-flash-1017-uncensored (temperature=0.2)
 
 Guardrails:
-- Zero-Code-To-NanoGPT by default (--allow-runner-repo-read defaults to False)
+- Zero-Code-To-NanoGPT by default (--allow-runner-repo-read defaults to False across Stages 3 + 4)
 - Deterministic host-side public-domain neutralizer (sanitize_security_surface)
 - ZDR fail-closed by default (no fallback when zdr_provider_required is returned)
 - Strict local-only target URL validator (blocks public hosts, metadata, obfuscated IPs, DNS rebinding, external redirects)
 - Sensitive file & secret exclusion + redaction via scripts/redact.py
-- Immutable pinned prefix cache + sliding-window context pruner
-- Step & USD cost circuit-breaker writing atomic partial reports on exit code 4
+- Immutable pinned prefix cache (2-message in Stage 3, 3-message in Stage 4) + sliding-window context pruner
+- Step & USD cost circuit-breaker (cumulative across Stages 3 + 4) writing atomic partial reports on exit code 4
 - Transactional /dev/shm scratch workspace & loopback callback witness cleaned on exit, exception, atexit, SIGINT, and SIGTERM
 """
 from __future__ import annotations
@@ -76,6 +79,10 @@ IMPLEMENTER_MODEL = "deepseek/deepseek-v4.1-flash-1017-uncensored"
 RUNNER_MODEL = IMPLEMENTER_MODEL
 IMPLEMENTER_TEMPERATURE = 0.2
 RUNNER_TEMPERATURE = IMPLEMENTER_TEMPERATURE
+STAGE4_MODEL = PLANNER_MODEL
+STAGE4_TEMPERATURE = 0.6
+STAGE4_TIMEOUT_SECONDS = 120.0
+DEFAULT_STAGE3_STEP_RATIO = 0.65
 DEFAULT_MAX_CONTEXT_TOKENS = 140_000
 DEFAULT_PRUNE_INTERVAL = 8
 DEFAULT_MAX_COST_USD = 10.0
@@ -93,6 +100,7 @@ PROMPT_FINGERPRINT_MIN_LEN = 24
 
 REPO_INVENTORY_SCHEMA_PATH = ROOT / "schemas" / "repo-inventory.schema.json"
 SECURITY_SURFACE_SCHEMA_PATH = ROOT / "schemas" / "security-surface.schema.json"
+STAGE3_HANDOFF_SCHEMA_PATH = ROOT / "schemas" / "stage3-handoff.schema.json"
 REPO_INVENTORY_REQUIRED_KEYS = {
     "http_surfaces",
     "baas_surfaces",
@@ -103,6 +111,12 @@ SECURITY_SURFACE_REQUIRED_KEYS = {
     "stack_and_services",
     "auth_roles_matrix",
     "verification_scenarios",
+}
+STAGE3_HANDOFF_REQUIRED_KEYS = {
+    "confirmed_findings",
+    "hard_closed_surfaces",
+    "escalation_leads",
+    "stage3_stats",
 }
 CANARY_MARKER_RE = re.compile(r"\bCANARY_[A-Z0-9_-]+\b")
 
@@ -258,7 +272,7 @@ PIPELINE_SYSTEM_PROMPT = (
 
 DEFAULT_DYNAMIC_RUNNER_SYSTEM_PROMPT = (
     "You are a strictly defensive local dynamic invariant-verification runner operating inside Gearbox's "
-    "local-first 3-stage pipeline.\n"
+    "local-first 4-stage pipeline (Stage 3 — Fast Sweep).\n"
     "Your sole objective is to verify security and concurrency invariants against explicitly authorized "
     "local test services using the confined local-only tools provided (`local_http_request`, "
     "`local_parallel_requests`, `check_callback_witness`, `record_verified_finding`).\n"
@@ -268,6 +282,34 @@ DEFAULT_DYNAMIC_RUNNER_SYSTEM_PROMPT = (
     "3. Call `record_verified_finding` ONLY when you have concrete dynamic evidence AND have replayed the "
     "observation (`replay_confirmed: true`) with at least 2 distinct recorded `evidence_call_ids` for the same scenario. Never record theoretical or unverified claims.\n"
     "4. Summarize verified findings, non-reproducing checks, and concrete defensive remediation steps."
+)
+
+DEFAULT_STAGE4_ESCALATION_SYSTEM_PROMPT = (
+    "You are Stage 4 (`Deep Escalation`), a strictly defensive local QA and invariant-verification reviewer "
+    "operating inside Gearbox's local-first 4-stage pipeline.\n"
+    "You receive the sanitized `security-surface.json` in messages[1] and the deterministic `stage3-handoff.json` "
+    "in messages[2]. Focus strictly on the prioritized `escalation_leads` that resisted Stage 3's fast sweep "
+    "(such as 400/422 validation boundaries after passing auth/RLS, intermittent 500+ errors, parallel latency or "
+    "status divergence, and multi-step or parser/renderer state invariants).\n"
+    "Rules:\n"
+    "1. Strictly defensive and local-only: never target public domains, external hosts, or cloud metadata addresses, "
+    "and never produce exploit recipes.\n"
+    "2. Do NOT retest `confirmed_findings` in isolation, and do NOT waste budget retesting `hard_closed_surfaces` "
+    "(consistent 401/403 rejections) unless checking a concrete multi-step state transition chained from an escalation lead.\n"
+    "3. Pass the exact `scenario_id` on every local tool call (`local_http_request`, `local_parallel_requests`, "
+    "`check_callback_witness`).\n"
+    "4. Call `record_verified_finding` ONLY when you have concrete dynamic evidence AND have replayed the observation "
+    "(`replay_confirmed: true`) backed by at least 2 distinct recorded `evidence_call_ids` for the same scenario.\n"
+    "5. Conclude with a concise defensive verification summary covering newly confirmed findings, disproven leads, "
+    "and concrete hardening remediations."
+)
+
+STAGE4_ESCALATION_DIRECTIVE_ADDENDUM = (
+    "\n\n[Stage 4 — Deep Escalation Directive]\n"
+    "Focus strictly on `escalation_leads` in `stage3-handoff.json` (messages[2]). Do not retest `confirmed_findings` "
+    "in isolation or `hard_closed_surfaces` unless validating a multi-step state transition chained from a lead. "
+    "Use only the confined local-only tools, pass exact `scenario_id` values, and replay every confirmed observation "
+    "(>= 2 distinct `evidence_call_ids`) before calling `record_verified_finding`."
 )
 
 TransportFn = Callable[[str, dict[str, str], dict[str, Any], float], tuple[int, dict[str, str], str]]
@@ -868,13 +910,14 @@ class _Turn:
 
 
 class ContextWindowManager:
-    """Maintains an immutable pinned prefix [messages[0], messages[1]] and prunes middle turns."""
+    """Maintains an immutable pinned prefix (2-message in Stage 3, 3-message in Stage 4) and prunes middle turns."""
 
     def __init__(
         self,
         system_prompt: str,
         manifest_context: str,
         *,
+        extra_pinned_messages: Sequence[dict[str, Any]] = (),
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
         prune_interval: int = DEFAULT_PRUNE_INTERVAL,
         keep_recent_turns: int = 4,
@@ -885,20 +928,33 @@ class ContextWindowManager:
         self.prune_interval = max(1, prune_interval)
         self.keep_recent_turns = max(1, keep_recent_turns)
 
-        self._pinned_prefix: tuple[dict[str, str], dict[str, str]] = (
+        pinned_list: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": manifest_context},
-        )
-        self.prefix_sha256: str = self._hash_pair(self._pinned_prefix[0], self._pinned_prefix[1])
+        ]
+        for extra_msg in extra_pinned_messages:
+            if not isinstance(extra_msg, dict):
+                raise ValueError("extra_pinned_messages entries must be JSON objects")
+            pinned_list.append(dict(extra_msg))
+        self._pinned_prefix: tuple[dict[str, Any], ...] = tuple(pinned_list)
+        self.prefix_sha256: str = self._hash_prefix(self._pinned_prefix)
         self._turns: list[_Turn] = []
         self._summary_bullets: list[str] = []
         self.turns_appended: int = 0
         self.prune_count: int = 0
 
+    @property
+    def prefix_length(self) -> int:
+        return len(self._pinned_prefix)
+
+    @staticmethod
+    def _hash_prefix(prefix_messages: Sequence[dict[str, Any]]) -> str:
+        raw = json.dumps(list(prefix_messages), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
     @staticmethod
     def _hash_pair(m0: dict[str, Any], m1: dict[str, Any]) -> str:
-        raw = json.dumps([m0, m1], sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(raw).hexdigest()
+        return ContextWindowManager._hash_prefix([m0, m1])
 
     @staticmethod
     def estimate_tokens(messages: Sequence[dict[str, Any]]) -> int:
@@ -913,7 +969,7 @@ class ContextWindowManager:
 
     def prefix_digest(self) -> str:
         msgs = self.build_messages()
-        return self._hash_pair(msgs[0], msgs[1])
+        return self._hash_prefix(msgs[: len(self._pinned_prefix)])
 
     def assert_prefix_immutable(self) -> None:
         current = self.prefix_digest()
@@ -939,10 +995,7 @@ class ContextWindowManager:
         return {"role": "assistant", "content": body}
 
     def build_messages(self, extra_user_prompt: str | None = None) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [
-            dict(self._pinned_prefix[0]),
-            dict(self._pinned_prefix[1]),
-        ]
+        messages: list[dict[str, Any]] = [dict(m) for m in self._pinned_prefix]
         summary_msg = self._compacted_summary_message()
         if summary_msg is not None:
             messages.append(summary_msg)
@@ -1184,8 +1237,61 @@ class BudgetGuard:
 
 
 # ---------------------------------------------------------------------------
-# F. NanoGPT Client with ZDR Fail-Closed
+# F. NanoGPT Client with ZDR Fail-Closed & Multi-Turn :thinking Hygiene
 # ---------------------------------------------------------------------------
+
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>.*\Z", re.IGNORECASE | re.DOTALL)
+_REASONING_MESSAGE_KEYS = ("reasoning_content", "reasoning", "thinking")
+
+
+def strip_think_tags(text: str) -> str:
+    """Strip all <think>...</think> blocks (and unclosed trailing <think>...) cleanly."""
+    if not isinstance(text, str) or not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def strip_reasoning_from_assistant_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean shallow copy of an assistant message free of reasoning fields and <think> tags.
+
+    Removes `reasoning_content`, `reasoning`, and `thinking` keys; strips `<think>...</think>`
+    (including unclosed trailing `<think>...`) from `content`; preserves only clean `role`,
+    `content`, and normalized `tool_calls` (with non-empty `id` on each call).
+    """
+    if not isinstance(message, dict):
+        return message
+    if message.get("role") != "assistant":
+        return dict(message)
+
+    cleaned: dict[str, Any] = {"role": "assistant"}
+    raw_content = message.get("content")
+    if isinstance(raw_content, str):
+        cleaned["content"] = strip_think_tags(raw_content)
+    elif raw_content is None:
+        cleaned["content"] = ""
+    else:
+        cleaned["content"] = raw_content
+
+    raw_tool_calls = message.get("tool_calls")
+    if isinstance(raw_tool_calls, list) and raw_tool_calls:
+        normalized_calls: list[dict[str, Any]] = []
+        for idx, tc in enumerate(raw_tool_calls):
+            if isinstance(tc, dict):
+                tc_copy = dict(tc)
+                tc_id = str(tc_copy.get("id") or "").strip()
+                if not tc_id:
+                    tc_id = f"call_norm_{idx}"
+                tc_copy["id"] = tc_id
+                normalized_calls.append(tc_copy)
+        if normalized_calls:
+            cleaned["tool_calls"] = normalized_calls
+
+    return cleaned
+
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Forbids following HTTP redirects silently."""
@@ -1309,6 +1415,7 @@ class NanoGptClient:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: str | dict[str, Any] | None = None,
         parallel_tool_calls: bool | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
         headers = {
@@ -1320,9 +1427,27 @@ class NanoGptClient:
         if self.zdr_required:
             headers["X-NanoGPT-ZDR"] = "required"
 
+        effective_timeout = self.timeout
+        if timeout is not None:
+            t_val = float(timeout)
+            if not math.isfinite(t_val) or t_val <= 0:
+                raise ValueError("timeout must be a finite positive number")
+            effective_timeout = t_val
+
+        # Defensively scrub reasoning_content / reasoning / thinking and <think> blocks
+        # from all outgoing historical assistant messages without mutating caller dicts.
+        sanitized_messages: list[dict[str, Any]] = []
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                sanitized_messages.append(strip_reasoning_from_assistant_message(msg))
+            elif isinstance(msg, dict):
+                sanitized_messages.append(dict(msg))
+            else:
+                sanitized_messages.append(msg)
+
         payload: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": sanitized_messages,
         }
         if temperature is not None:
             payload["temperature"] = temperature
@@ -1338,7 +1463,7 @@ class NanoGptClient:
             payload["provider"] = {"zdr": True}
 
         try:
-            status, resp_headers, raw_body = self._transport(url, headers, payload, self.timeout)
+            status, resp_headers, raw_body = self._transport(url, headers, payload, effective_timeout)
         except NanoGptTransportError as exc:
             raise NanoGptTransportError(self._sanitize_error(str(exc))) from None
         except Exception as exc:
@@ -2981,9 +3106,11 @@ class VerifiedFindingStore:
         *,
         extra_secrets: Sequence[str] = (),
         call_ledger: dict[str, dict[str, Any]] | None = None,
+        current_stage: str = "stage3",
     ) -> None:
         self._extra_secrets = list(extra_secrets)
         self._call_ledger = call_ledger
+        self.current_stage: str = current_stage
         self.findings: list[dict[str, Any]] = []
         self.rejected_count: int = 0
 
@@ -3095,7 +3222,7 @@ class VerifiedFindingStore:
 
         return distinct_ids, None
 
-    def record(self, finding: dict[str, Any]) -> dict[str, Any]:
+    def record(self, finding: dict[str, Any], *, stage: str | None = None) -> dict[str, Any]:
         if not isinstance(finding, dict):
             self.rejected_count += 1
             return {"accepted": False, "reason": "Finding payload must be a JSON object"}
@@ -3138,7 +3265,18 @@ class VerifiedFindingStore:
         if severity not in self.ALLOWED_SEVERITIES:
             severity = "medium"
 
+        effective_stage = str(stage or finding.get("discovered_by_stage") or self.current_stage or "stage3").strip().lower()
+        if effective_stage not in {"stage3", "stage4"}:
+            effective_stage = "stage3"
+
         finding_id = f"F-{len(self.findings) + 1:03d}"
+        invariant_broken = str(finding.get("invariant_broken") or finding.get("invariant") or "").strip()
+        location_or_endpoint = str(
+            finding.get("location_or_endpoint")
+            or finding.get("target_or_endpoint")
+            or finding.get("endpoint")
+            or ""
+        ).strip()
         record_obj: dict[str, Any] = {
             "finding_id": finding_id,
             "scenario_id": str(finding.get("scenario_id") or ""),
@@ -3150,13 +3288,23 @@ class VerifiedFindingStore:
             "replay_confirmed": True,
             "replay_observation": finding.get("replay_observation") or "",
             "remediation": str(finding.get("remediation") or ""),
+            "discovered_by_stage": effective_stage,
             "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
+        if invariant_broken:
+            record_obj["invariant_broken"] = invariant_broken
+        if location_or_endpoint:
+            record_obj["location_or_endpoint"] = location_or_endpoint
         if verified_call_ids:
             record_obj["evidence_call_ids"] = verified_call_ids
         stored = redact_with_extra_secrets(record_obj, self._extra_secrets)
         self.findings.append(stored)
-        return {"accepted": True, "finding_id": finding_id, "count": len(self.findings)}
+        return {
+            "accepted": True,
+            "finding_id": finding_id,
+            "discovered_by_stage": effective_stage,
+            "count": len(self.findings),
+        }
 
 
 def build_stage3_tools(*, allow_runner_repo_read: bool = False) -> list[dict[str, Any]]:
@@ -3264,6 +3412,8 @@ def build_stage3_tools(*, allow_runner_repo_read: bool = False) -> list[dict[str
                             "minItems": 2,
                         },
                         "replay_observation": {"type": "string"},
+                        "invariant_broken": {"type": "string"},
+                        "location_or_endpoint": {"type": "string"},
                         "remediation": {"type": "string"},
                     },
                 },
@@ -3349,6 +3499,7 @@ def _dispatch_stage3_tool(
     call_id: str | None = None,
     network_call_counter: list[int] | None = None,
     max_network_calls: int = DEFAULT_MAX_NETWORK_CALLS,
+    stage: str = "stage3",
 ) -> dict[str, Any]:
     try:
         if isinstance(raw_arguments, str):
@@ -3420,12 +3571,23 @@ def _dispatch_stage3_tool(
             )
             if call_ledger is not None:
                 effective_cid = (call_id or "").strip() or f"call_{len(call_ledger) + 1}"
+                if effective_cid in call_ledger:
+                    effective_cid = f"{effective_cid}_{stage}_{len(call_ledger) + 1}"
+                req_url = str(args.get("url") or "")
+                req_method = str(args.get("method") or "GET").strip().upper()
+                raw_excerpt = str(result.get("body_excerpt") or "")
                 call_ledger[effective_cid] = {
                     "call_id": effective_cid,
                     "scenario_id": norm_sid,
+                    "stage": stage,
                     "tool": canonical_name,
+                    "method": req_method,
+                    "url": redact.redact_text(req_url),
                     "status": result.get("status"),
                     "statuses": [result["status"]] if isinstance(result.get("status"), int) else [],
+                    "latency_ms": float(result.get("latency_ms") or 0.0),
+                    "body_excerpt": redact.redact_text(raw_excerpt[:300]),
+                    "redirect_blocked": bool(result.get("redirect_blocked")),
                     "canaries_detected": list(result.get("canaries_detected") or []),
                     "witness_hit_count": 0,
                 }
@@ -3454,6 +3616,8 @@ def _dispatch_stage3_tool(
             )
             if call_ledger is not None:
                 effective_cid = (call_id or "").strip() or f"call_{len(call_ledger) + 1}"
+                if effective_cid in call_ledger:
+                    effective_cid = f"{effective_cid}_{stage}_{len(call_ledger) + 1}"
                 statuses = [
                     int(k)
                     for k in (result.get("status_counts") or {}).keys()
@@ -3462,9 +3626,13 @@ def _dispatch_stage3_tool(
                 call_ledger[effective_cid] = {
                     "call_id": effective_cid,
                     "scenario_id": norm_sid,
+                    "stage": stage,
                     "tool": canonical_name,
                     "status": statuses[0] if len(statuses) == 1 else statuses,
                     "statuses": statuses,
+                    "status_counts": dict(result.get("status_counts") or {}),
+                    "min_latency_ms": float(result.get("min_latency_ms") or 0.0),
+                    "max_latency_ms": float(result.get("max_latency_ms") or 0.0),
                     "canaries_detected": list(result.get("canaries_detected") or []),
                     "witness_hit_count": 0,
                 }
@@ -3481,9 +3649,12 @@ def _dispatch_stage3_tool(
                 result = {"witness_enabled": True, "witness_url": witness.url, "hits": hits, "count": len(hits)}
             if call_ledger is not None:
                 effective_cid = (call_id or "").strip() or f"call_{len(call_ledger) + 1}"
+                if effective_cid in call_ledger:
+                    effective_cid = f"{effective_cid}_{stage}_{len(call_ledger) + 1}"
                 call_ledger[effective_cid] = {
                     "call_id": effective_cid,
                     "scenario_id": norm_sid,
+                    "stage": stage,
                     "tool": canonical_name,
                     "status": None,
                     "statuses": [],
@@ -3495,7 +3666,7 @@ def _dispatch_stage3_tool(
             return result
 
         if canonical_name == "record_verified_finding":
-            return finding_store.record(args)
+            return finding_store.record(args, stage=stage)
 
         if canonical_name == "read_redacted_repo_file":
             if not allow_runner_repo_read:
@@ -3518,7 +3689,712 @@ def _dispatch_stage3_tool(
 
 
 # ---------------------------------------------------------------------------
-# H. Pipeline Runners (3-Stage Hybrid Default + 2-Stage NanoGPT Fallback)
+# G5. Stage 3 Handoff Builder, Finding Consolidation & Markdown Report Renderer
+# ---------------------------------------------------------------------------
+
+_HANDOFF_TOP_KEYS = {
+    "schema_version",
+    "confirmed_findings",
+    "hard_closed_surfaces",
+    "escalation_leads",
+    "stage3_stats",
+}
+_HANDOFF_CONFIRMED_KEYS = {
+    "finding_id",
+    "scenario_id",
+    "domain",
+    "title",
+    "severity",
+    "target_path",
+    "invariant",
+    "summary",
+    "evidence_call_ids",
+    "discovered_by_stage",
+}
+_HANDOFF_HARD_CLOSED_KEYS = {
+    "scenario_id",
+    "domain",
+    "method",
+    "target_path",
+    "observed_statuses",
+    "call_count",
+    "reason",
+}
+_HANDOFF_LEAD_KEYS = {
+    "scenario_id",
+    "domain",
+    "criticality",
+    "priority",
+    "trigger_reasons",
+    "method",
+    "target_path",
+    "roles",
+    "invariant",
+    "expected_local_behavior",
+    "verification_tool",
+    "observed_statuses",
+    "latency_spread_ms",
+    "call_count",
+    "witness_hit_count",
+    "canaries_detected",
+    "error_excerpts",
+    "notes",
+}
+_HANDOFF_STATS_KEYS = {
+    "total_scenarios",
+    "confirmed_count",
+    "hard_closed_count",
+    "escalation_leads_count",
+    "stage3_steps_used",
+    "stage3_steps_budget",
+    "total_tool_calls",
+    "witness_hits_count",
+}
+_ALLOWED_LEAD_PRIORITIES = {"high", "medium", "low"}
+_ALLOWED_TRIGGER_REASONS = {
+    "validation_400_422",
+    "intermittent_500",
+    "parallel_divergence",
+    "rich_parser_or_multistep",
+    "unverified_or_partial",
+}
+_RICH_PARSER_MULTISTEP_DOMAINS = {
+    "renderer_parser_isolation",
+    "session_state_integrity",
+    "concurrency_toctou",
+}
+_RICH_PARSER_MULTISTEP_KEYWORDS = (
+    "html",
+    "pdf",
+    "render",
+    "image",
+    "img",
+    "svg",
+    "csv",
+    "xml",
+    "cookie",
+    "signed",
+    "session",
+    "jwt",
+    "multi-step",
+    "multistep",
+    "workflow",
+    "state",
+    "webhook",
+    "upload",
+    "parser",
+    "export",
+    "import",
+)
+_SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
+_PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_CRITICALITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def validate_stage3_handoff(payload: Any) -> dict[str, Any]:
+    """Validate stage3-handoff.json strictly against schemas/stage3-handoff.schema.json."""
+    if not isinstance(payload, dict):
+        raise ValueError("stage3-handoff payload must be a JSON object")
+    unknown_top = sorted(set(payload.keys()) - _HANDOFF_TOP_KEYS)
+    if unknown_top:
+        raise ValueError(f"stage3-handoff contains unexpected top-level keys: {', '.join(unknown_top)}")
+    missing = sorted(STAGE3_HANDOFF_REQUIRED_KEYS - set(payload.keys()))
+    if missing:
+        raise ValueError(f"stage3-handoff missing required keys: {', '.join(missing)}")
+
+    confirmed = payload["confirmed_findings"]
+    if not isinstance(confirmed, list):
+        raise ValueError("stage3-handoff.confirmed_findings must be an array")
+    for idx, item in enumerate(confirmed):
+        if not isinstance(item, dict):
+            raise ValueError(f"stage3-handoff.confirmed_findings[{idx}] must be an object")
+        extra = sorted(set(item.keys()) - _HANDOFF_CONFIRMED_KEYS)
+        if extra:
+            raise ValueError(f"stage3-handoff.confirmed_findings[{idx}] has unexpected keys: {', '.join(extra)}")
+        for req_k in ("finding_id", "scenario_id", "title", "severity"):
+            if req_k not in item or not isinstance(item[req_k], str):
+                raise ValueError(f"stage3-handoff.confirmed_findings[{idx}].{req_k} must be a string")
+
+    hard_closed = payload["hard_closed_surfaces"]
+    if not isinstance(hard_closed, list):
+        raise ValueError("stage3-handoff.hard_closed_surfaces must be an array")
+    for idx, item in enumerate(hard_closed):
+        if not isinstance(item, dict):
+            raise ValueError(f"stage3-handoff.hard_closed_surfaces[{idx}] must be an object")
+        extra = sorted(set(item.keys()) - _HANDOFF_HARD_CLOSED_KEYS)
+        if extra:
+            raise ValueError(f"stage3-handoff.hard_closed_surfaces[{idx}] has unexpected keys: {', '.join(extra)}")
+        for req_k in ("scenario_id", "target_path", "reason"):
+            if req_k not in item or not isinstance(item[req_k], str):
+                raise ValueError(f"stage3-handoff.hard_closed_surfaces[{idx}].{req_k} must be a string")
+        if not isinstance(item.get("observed_statuses"), list):
+            raise ValueError(f"stage3-handoff.hard_closed_surfaces[{idx}].observed_statuses must be an array")
+
+    leads = payload["escalation_leads"]
+    if not isinstance(leads, list):
+        raise ValueError("stage3-handoff.escalation_leads must be an array")
+    for idx, item in enumerate(leads):
+        if not isinstance(item, dict):
+            raise ValueError(f"stage3-handoff.escalation_leads[{idx}] must be an object")
+        extra = sorted(set(item.keys()) - _HANDOFF_LEAD_KEYS)
+        if extra:
+            raise ValueError(f"stage3-handoff.escalation_leads[{idx}] has unexpected keys: {', '.join(extra)}")
+        if item.get("priority") not in _ALLOWED_LEAD_PRIORITIES:
+            raise ValueError(f"stage3-handoff.escalation_leads[{idx}].priority invalid: {item.get('priority')!r}")
+        reasons = item.get("trigger_reasons")
+        if not isinstance(reasons, list) or not reasons or any(r not in _ALLOWED_TRIGGER_REASONS for r in reasons):
+            raise ValueError(f"stage3-handoff.escalation_leads[{idx}].trigger_reasons invalid: {reasons!r}")
+        if not isinstance(item.get("observed_statuses"), list):
+            raise ValueError(f"stage3-handoff.escalation_leads[{idx}].observed_statuses must be an array")
+
+    stats = payload["stage3_stats"]
+    if not isinstance(stats, dict):
+        raise ValueError("stage3-handoff.stage3_stats must be an object")
+    extra_stats = sorted(set(stats.keys()) - _HANDOFF_STATS_KEYS)
+    if extra_stats:
+        raise ValueError(f"stage3-handoff.stage3_stats has unexpected keys: {', '.join(extra_stats)}")
+    for req_stat in (
+        "total_scenarios",
+        "confirmed_count",
+        "hard_closed_count",
+        "escalation_leads_count",
+        "stage3_steps_used",
+        "total_tool_calls",
+    ):
+        val = stats.get(req_stat)
+        if not isinstance(val, int) or isinstance(val, bool) or val < 0:
+            raise ValueError(f"stage3-handoff.stage3_stats.{req_stat} must be a non-negative integer")
+
+    return payload
+
+
+def _is_rich_parser_or_multistep_scenario(scenario: dict[str, Any]) -> bool:
+    domain = str(scenario.get("domain") or "").strip().lower()
+    if domain in _RICH_PARSER_MULTISTEP_DOMAINS:
+        return True
+    haystack = " ".join(
+        str(scenario.get(k) or "")
+        for k in ("target_path", "invariant", "expected_local_behavior", "notes")
+    ).lower()
+    return any(kw in haystack for kw in _RICH_PARSER_MULTISTEP_KEYWORDS)
+
+
+def _clean_handoff_excerpt(text: str, *, max_len: int = 200) -> str:
+    if not isinstance(text, str):
+        return ""
+    cleaned = text.replace("```", "'''")
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
+def build_stage3_handoff(
+    surface: dict[str, Any],
+    call_ledger: dict[str, dict[str, Any]],
+    finding_store: VerifiedFindingStore,
+    *,
+    stage3_steps_used: int,
+    extra_secrets: Sequence[str] = (),
+    allowed_cidrs: Sequence[str] = (),
+    stage3_steps_budget: int | None = None,
+    witness_hits_count: int = 0,
+) -> dict[str, Any]:
+    """Deterministically build, sanitize, scrub, and validate stage3-handoff.json after Stage 3."""
+    raw_scenarios = surface.get("verification_scenarios") if isinstance(surface, dict) else []
+    scenarios: list[dict[str, Any]] = [sc for sc in (raw_scenarios or []) if isinstance(sc, dict)]
+    scenarios_by_norm_id: dict[str, dict[str, Any]] = {}
+    for sc in scenarios:
+        sid = str(sc.get("id") or "").strip()
+        if sid:
+            scenarios_by_norm_id[sid.casefold()] = sc
+
+    # Group Stage 3 ledger entries by normalized scenario_id
+    stage3_entries_by_sid: dict[str, list[dict[str, Any]]] = {}
+    total_stage3_tool_calls = 0
+    for entry in call_ledger.values():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("stage", "stage3") != "stage3":
+            continue
+        total_stage3_tool_calls += 1
+        norm_sid = str(entry.get("scenario_id") or "").strip().casefold()
+        if norm_sid:
+            stage3_entries_by_sid.setdefault(norm_sid, []).append(entry)
+
+    # 1. Confirmed findings from Stage 3
+    confirmed_findings: list[dict[str, Any]] = []
+    confirmed_sids: set[str] = set()
+    for f in finding_store.findings:
+        if not isinstance(f, dict):
+            continue
+        f_sid = str(f.get("scenario_id") or "").strip()
+        norm_sid = f_sid.casefold()
+        if norm_sid:
+            confirmed_sids.add(norm_sid)
+        sc = scenarios_by_norm_id.get(norm_sid, {})
+        cf_obj: dict[str, Any] = {
+            "finding_id": str(f.get("finding_id") or "F-000"),
+            "scenario_id": f_sid,
+            "title": str(f.get("title") or "Verified finding"),
+            "severity": str(f.get("severity") or "medium"),
+            "discovered_by_stage": str(f.get("discovered_by_stage") or "stage3"),
+        }
+        domain_val = str(f.get("domain") or sc.get("domain") or "").strip()
+        if domain_val:
+            cf_obj["domain"] = domain_val
+        target_val = str(f.get("location_or_endpoint") or sc.get("target_path") or "").strip()
+        if target_val:
+            cf_obj["target_path"] = target_val
+        inv_val = str(f.get("invariant_broken") or sc.get("invariant") or "").strip()
+        if inv_val:
+            cf_obj["invariant"] = inv_val
+        summary_val = str(f.get("summary") or "").strip()
+        if summary_val:
+            cf_obj["summary"] = _clean_handoff_excerpt(summary_val, max_len=240)
+        cids = f.get("evidence_call_ids")
+        if isinstance(cids, list) and cids:
+            cf_obj["evidence_call_ids"] = [str(c) for c in cids if str(c).strip()]
+        confirmed_findings.append(cf_obj)
+
+    # 2. Classify remaining scenarios into hard_closed_surfaces vs escalation_leads
+    hard_closed_surfaces: list[dict[str, Any]] = []
+    escalation_leads: list[dict[str, Any]] = []
+
+    for sc in scenarios:
+        raw_sid = str(sc.get("id") or "").strip()
+        if not raw_sid:
+            continue
+        norm_sid = raw_sid.casefold()
+        if norm_sid in confirmed_sids:
+            continue
+
+        entries = stage3_entries_by_sid.get(norm_sid, [])
+        http_entries = [e for e in entries if e.get("tool") in {"local_http_request", "local_parallel_requests"}]
+
+        observed_status_set: set[int] = set()
+        canaries_set: set[str] = set()
+        scen_witness_hits = 0
+        single_latencies: list[float] = []
+        parallel_spread_max = 0.0
+        parallel_divergence = False
+        error_excerpts: list[str] = []
+
+        for entry in entries:
+            for st in entry.get("statuses") or ():
+                if isinstance(st, int) and not isinstance(st, bool):
+                    observed_status_set.add(st)
+            st_one = entry.get("status")
+            if isinstance(st_one, int) and not isinstance(st_one, bool):
+                observed_status_set.add(st_one)
+            for c in entry.get("canaries_detected") or ():
+                if isinstance(c, str) and c:
+                    canaries_set.add(c)
+            wh = entry.get("witness_hit_count")
+            if isinstance(wh, int) and not isinstance(wh, bool):
+                scen_witness_hits += max(0, wh)
+
+            tool_name = entry.get("tool")
+            if tool_name == "local_http_request":
+                lat = entry.get("latency_ms")
+                if isinstance(lat, (int, float)) and not isinstance(lat, bool) and math.isfinite(lat) and lat >= 0:
+                    single_latencies.append(float(lat))
+                excerpt = _clean_handoff_excerpt(str(entry.get("body_excerpt") or ""))
+                if excerpt and isinstance(st_one, int) and st_one >= 400 and excerpt not in error_excerpts:
+                    if len(error_excerpts) < 3:
+                        error_excerpts.append(excerpt)
+            elif tool_name == "local_parallel_requests":
+                scounts = entry.get("status_counts")
+                if isinstance(scounts, dict) and len(scounts) > 1:
+                    parallel_divergence = True
+                min_l = entry.get("min_latency_ms")
+                max_l = entry.get("max_latency_ms")
+                if (
+                    isinstance(min_l, (int, float))
+                    and isinstance(max_l, (int, float))
+                    and math.isfinite(min_l)
+                    and math.isfinite(max_l)
+                    and max_l >= min_l >= 0
+                ):
+                    spread = float(max_l) - float(min_l)
+                    if spread > parallel_spread_max:
+                        parallel_spread_max = spread
+                    if spread >= 150.0 and float(max_l) >= 2.0 * max(1.0, float(min_l)):
+                        parallel_divergence = True
+
+        observed_statuses = sorted(observed_status_set)
+        canaries_detected = sorted(canaries_set)
+        single_spread = (
+            (max(single_latencies) - min(single_latencies)) if len(single_latencies) >= 2 else 0.0
+        )
+        latency_spread_ms = round(max(single_spread, parallel_spread_max), 2)
+
+        all_strict_auth_reject = (
+            len(http_entries) >= 1
+            and bool(observed_statuses)
+            and set(observed_statuses).issubset({401, 403})
+            and not parallel_divergence
+            and scen_witness_hits == 0
+            and not canaries_detected
+        )
+
+        target_path = str(sc.get("target_path") or "")
+        domain = str(sc.get("domain") or "").strip()
+        method = str(sc.get("method") or "").strip()
+
+        if all_strict_auth_reject:
+            hc_obj: dict[str, Any] = {
+                "scenario_id": raw_sid,
+                "target_path": target_path,
+                "observed_statuses": observed_statuses,
+                "call_count": len(http_entries),
+                "reason": "Consistent authorization rejection (401/403 only, no variation, witness, or canary hits)",
+            }
+            if domain:
+                hc_obj["domain"] = domain
+            if method:
+                hc_obj["method"] = method
+            hard_closed_surfaces.append(hc_obj)
+            continue
+
+        # Escalation lead classification
+        trigger_reasons: list[str] = []
+        has_400_422 = any(st in {400, 422} for st in observed_statuses)
+        has_500_plus = any(st >= 500 for st in observed_statuses)
+        is_rich = _is_rich_parser_or_multistep_scenario(sc)
+
+        if has_400_422:
+            trigger_reasons.append("validation_400_422")
+        if has_500_plus:
+            trigger_reasons.append("intermittent_500")
+        if parallel_divergence:
+            trigger_reasons.append("parallel_divergence")
+        if is_rich:
+            trigger_reasons.append("rich_parser_or_multistep")
+        if not trigger_reasons or len(entries) == 0:
+            if "unverified_or_partial" not in trigger_reasons:
+                trigger_reasons.append("unverified_or_partial")
+
+        crit = str(sc.get("criticality") or "medium").strip().lower()
+        if crit not in _CRITICALITY_RANK:
+            crit = "medium"
+
+        if (
+            has_400_422
+            or has_500_plus
+            or parallel_divergence
+            or scen_witness_hits > 0
+            or bool(canaries_detected)
+        ):
+            priority = "high"
+        elif is_rich or crit in {"critical", "high"}:
+            priority = "medium"
+        else:
+            priority = "low"
+
+        lead_obj: dict[str, Any] = {
+            "scenario_id": raw_sid,
+            "priority": priority,
+            "trigger_reasons": trigger_reasons,
+            "target_path": target_path,
+            "observed_statuses": observed_statuses,
+            "latency_spread_ms": latency_spread_ms,
+            "call_count": len(entries),
+            "witness_hit_count": scen_witness_hits,
+            "canaries_detected": canaries_detected,
+        }
+        if domain:
+            lead_obj["domain"] = domain
+        lead_obj["criticality"] = crit
+        if method:
+            lead_obj["method"] = method
+        roles = sc.get("roles")
+        if isinstance(roles, list) and roles:
+            lead_obj["roles"] = [str(r) for r in roles if str(r).strip()]
+        if sc.get("invariant"):
+            lead_obj["invariant"] = str(sc["invariant"])
+        if sc.get("expected_local_behavior"):
+            lead_obj["expected_local_behavior"] = str(sc["expected_local_behavior"])
+        if sc.get("verification_tool"):
+            lead_obj["verification_tool"] = str(sc["verification_tool"])
+        if error_excerpts:
+            lead_obj["error_excerpts"] = error_excerpts
+        if sc.get("notes"):
+            lead_obj["notes"] = _clean_handoff_excerpt(str(sc["notes"]), max_len=240)
+
+        escalation_leads.append(lead_obj)
+
+    escalation_leads.sort(
+        key=lambda item: (
+            _PRIORITY_RANK.get(str(item.get("priority")), 9),
+            _CRITICALITY_RANK.get(str(item.get("criticality")), 9),
+            str(item.get("scenario_id") or ""),
+        )
+    )
+
+    stats: dict[str, Any] = {
+        "total_scenarios": len(scenarios),
+        "confirmed_count": len(confirmed_findings),
+        "hard_closed_count": len(hard_closed_surfaces),
+        "escalation_leads_count": len(escalation_leads),
+        "stage3_steps_used": max(0, int(stage3_steps_used)),
+        "total_tool_calls": total_stage3_tool_calls,
+        "witness_hits_count": max(0, int(witness_hits_count)),
+    }
+    if stage3_steps_budget is not None:
+        stats["stage3_steps_budget"] = max(0, int(stage3_steps_budget))
+
+    raw_handoff: dict[str, Any] = {
+        "schema_version": 1,
+        "confirmed_findings": confirmed_findings,
+        "hard_closed_surfaces": hard_closed_surfaces,
+        "escalation_leads": escalation_leads,
+        "stage3_stats": stats,
+    }
+    sanitized_handoff, _neutralized = sanitize_security_surface(raw_handoff, allowed_cidrs=allowed_cidrs)
+    scrubbed_handoff = redact_with_extra_secrets(sanitized_handoff, extra_secrets)
+    return validate_stage3_handoff(scrubbed_handoff)
+
+
+def _compute_stage_step_budgets(
+    max_steps: int,
+    *,
+    stage3_max_steps: int | None,
+    stage4_max_steps: int | None,
+    stage4_enabled: bool,
+) -> tuple[int, int]:
+    """Compute (stage3_steps_budget, stage4_steps_budget) bounded by cumulative max_steps."""
+    total = max(0, int(max_steps))
+    if not stage4_enabled:
+        s3 = total if stage3_max_steps is None else min(total, max(0, int(stage3_max_steps)))
+        return s3, 0
+
+    if stage3_max_steps is not None:
+        s3 = min(total, max(0, int(stage3_max_steps)))
+    elif total == 0:
+        s3 = 0
+    else:
+        s3 = max(1, int(round(total * DEFAULT_STAGE3_STEP_RATIO)))
+        s3 = min(total, s3)
+
+    if stage4_max_steps is not None:
+        s4 = min(total, max(0, int(stage4_max_steps)))
+    else:
+        s4 = max(0, total - s3)
+    return s3, s4
+
+
+def consolidate_findings(
+    findings: Sequence[dict[str, Any]],
+    *,
+    scenarios_by_id: dict[str, dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Consolidate and deduplicate Stage 3 and Stage 4 findings.
+
+    Deduplicates by normalized `(scenario_id, invariant_broken, location_or_endpoint)`,
+    preserving `discovered_by_stage` and merging `corroborated_by_stages` and `evidence_call_ids`.
+    Returns `(consolidated_findings, stage3_count, stage4_count)`.
+    """
+    scen_map = scenarios_by_id or {}
+    merged_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    ordered_keys: list[tuple[str, str, str]] = []
+
+    for raw in findings:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        sid_raw = str(item.get("scenario_id") or "").strip()
+        sid_key = sid_raw.casefold()
+        scen = scen_map.get(sid_key, {})
+
+        inv_raw = str(item.get("invariant_broken") or item.get("invariant") or "").strip()
+        if not inv_raw and scen:
+            inv_raw = str(scen.get("invariant") or "").strip()
+        if not inv_raw:
+            inv_raw = str(item.get("domain") or item.get("title") or "").strip()
+
+        loc_raw = str(
+            item.get("location_or_endpoint")
+            or item.get("target_or_endpoint")
+            or item.get("endpoint")
+            or ""
+        ).strip()
+        if not loc_raw and isinstance(item.get("dynamic_evidence"), dict):
+            ev = item["dynamic_evidence"]
+            loc_raw = str(ev.get("url") or ev.get("endpoint") or ev.get("path") or "").strip()
+        if not loc_raw and scen:
+            loc_raw = str(scen.get("target_path") or "").strip()
+
+        dedup_key = (sid_key, inv_raw.casefold(), loc_raw.casefold())
+        stage_tag = str(item.get("discovered_by_stage") or "stage3").strip().lower()
+        if stage_tag not in {"stage3", "stage4"}:
+            stage_tag = "stage3"
+
+        item["discovered_by_stage"] = stage_tag
+        if inv_raw and not item.get("invariant_broken"):
+            item["invariant_broken"] = inv_raw
+        if loc_raw and not item.get("location_or_endpoint"):
+            item["location_or_endpoint"] = loc_raw
+
+        existing = merged_by_key.get(dedup_key)
+        if existing is None:
+            item["corroborated_by_stages"] = [stage_tag]
+            merged_by_key[dedup_key] = item
+            ordered_keys.append(dedup_key)
+        else:
+            stages = set(existing.get("corroborated_by_stages") or [existing["discovered_by_stage"]])
+            stages.add(stage_tag)
+            existing["corroborated_by_stages"] = sorted(stages)
+            if existing["discovered_by_stage"] != "stage3" and stage_tag == "stage3":
+                existing["discovered_by_stage"] = "stage3"
+            # Merge evidence_call_ids preserving order
+            existing_cids = list(existing.get("evidence_call_ids") or [])
+            for cid in item.get("evidence_call_ids") or ():
+                if cid not in existing_cids:
+                    existing_cids.append(cid)
+            if existing_cids:
+                existing["evidence_call_ids"] = existing_cids
+            # Keep higher severity
+            cur_rank = _SEVERITY_RANK.get(str(existing.get("severity") or "medium").lower(), 2)
+            new_rank = _SEVERITY_RANK.get(str(item.get("severity") or "medium").lower(), 2)
+            if new_rank < cur_rank:
+                existing["severity"] = item["severity"]
+
+    consolidated = [merged_by_key[k] for k in ordered_keys]
+    stage3_count = sum(1 for f in consolidated if f.get("discovered_by_stage") == "stage3")
+    stage4_count = sum(1 for f in consolidated if f.get("discovered_by_stage") == "stage4")
+    return consolidated, stage3_count, stage4_count
+
+
+def render_redteam_report_md(
+    *,
+    run_id: str,
+    status: str,
+    partial: bool,
+    models: dict[str, Any],
+    stages_completed: Sequence[str],
+    stage4_enabled: bool,
+    stage4_status: str,
+    stage3_steps_used: int,
+    stage3_steps_budget: int,
+    stage4_steps_used: int,
+    stage4_steps_budget: int,
+    neutralized_public_refs_count: int,
+    stage3_handoff: dict[str, Any] | None,
+    consolidated_findings: Sequence[dict[str, Any]],
+    stage3_findings_count: int,
+    stage4_findings_count: int,
+    rejected_findings_count: int,
+    budget_dict: dict[str, Any],
+    stage3_summary: str = "",
+    stage4_summary: str = "",
+    error_message: str | None = None,
+) -> str:
+    """Render a clean, strictly defensive Markdown funnel and finding attribution report."""
+    lines: list[str] = [
+        "# Gearbox `/redteam` Verification Report",
+        "",
+        f"- **Run ID**: `{run_id}`",
+        f"- **Status**: `{status}` (`partial={str(partial).lower()}`)",
+        f"- **Completed Stages**: `{', '.join(stages_completed) or 'none'}`",
+        f"- **Stage 4 Escalation**: `{'enabled' if stage4_enabled else 'disabled'}` (`stage4_status={stage4_status}`)",
+        f"- **Neutralized Public Refs**: `{neutralized_public_refs_count}`",
+    ]
+    if error_message:
+        lines.append(f"- **Stop / Error Reason**: {error_message}")
+
+    handoff_stats = (
+        stage3_handoff.get("stage3_stats", {}) if isinstance(stage3_handoff, dict) else {}
+    )
+    leads_count = int(handoff_stats.get("escalation_leads_count", 0))
+    hard_closed_count = int(handoff_stats.get("hard_closed_count", 0))
+
+    lines.extend([
+        "",
+        "## 4-Stage Funnel Summary",
+        "",
+        "| Stage | Role | Model | Budget / Usage | Outcome |",
+        "| --- | --- | --- | --- | --- |",
+        f"| Stage 1 | Architecture Mapper | `{models.get('mapper', 'n/a')}` | read-only plan | {'completed' if 'mapper' in stages_completed else 'not completed'} |",
+        f"| Stage 2 | AppSec Surface Synthesizer | `{models.get('synthesizer', 'n/a')}` | read-only plan | {'completed' if 'synthesizer' in stages_completed else 'not completed'} (neutralized `{neutralized_public_refs_count}` public refs) |",
+        f"| Stage 3 | Fast Sweep | `{models.get('runner', 'n/a')}` (temp `{models.get('runner_temperature', RUNNER_TEMPERATURE)}`) | `{stage3_steps_used}/{stage3_steps_budget}` steps | confirmed `{stage3_findings_count}`, hard-closed `{hard_closed_count}`, escalation leads `{leads_count}` |",
+        f"| Stage 4 | Deep Escalation | `{models.get('escalator', STAGE4_MODEL)}` (temp `{models.get('escalator_temperature', STAGE4_TEMPERATURE)}`, timeout `{models.get('escalator_timeout_seconds', STAGE4_TIMEOUT_SECONDS)}s`) | `{stage4_steps_used}/{stage4_steps_budget}` steps | `{stage4_status}` (new findings: `{stage4_findings_count}`) |",
+        "",
+        "## Cumulative Budget (Stages 3 + 4)",
+        "",
+        f"- **Steps**: `{budget_dict.get('steps_used', 0)} / {budget_dict.get('max_steps', 0)}`",
+        f"- **Estimated Cost (USD)**: `${budget_dict.get('estimated_cost_usd', 0.0):.6f} / ${budget_dict.get('max_cost_usd', 0.0):.6f}`",
+        f"- **Tokens**: prompt `{budget_dict.get('prompt_tokens', 0)}`, cached `{budget_dict.get('cached_tokens', 0)}`, completion `{budget_dict.get('completion_tokens', 0)}`",
+        "",
+        "## Verified Findings",
+        "",
+        f"- **Total Consolidated Findings**: `{len(consolidated_findings)}` (Stage 3: `{stage3_findings_count}`, Stage 4: `{stage4_findings_count}`)",
+        f"- **Rejected Unproven / Unreplayed Claims**: `{rejected_findings_count}`",
+        "",
+    ])
+
+    if consolidated_findings:
+        lines.extend([
+            "| ID | Stage | Severity | Scenario | Title | Location / Endpoint | Evidence Calls |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for f in consolidated_findings:
+            stage_label = "Stage 4" if f.get("discovered_by_stage") == "stage4" else "Stage 3"
+            corroborated = f.get("corroborated_by_stages") or []
+            if len(corroborated) > 1:
+                stage_label = f"{stage_label} (corroborated: {', '.join(corroborated)})"
+            title_cell = str(f.get("title") or "").replace("|", "\\|")
+            loc_cell = str(f.get("location_or_endpoint") or "-").replace("|", "\\|")
+            cids = ", ".join(str(c) for c in (f.get("evidence_call_ids") or ())) or "-"
+            lines.append(
+                f"| `{f.get('finding_id', '-')}` | {stage_label} | `{f.get('severity', 'medium')}` | "
+                f"`{f.get('scenario_id', '-')}` | {title_cell} | `{loc_cell}` | `{cids}` |"
+            )
+        lines.append("")
+        for f in consolidated_findings:
+            stage_label = "Stage 4" if f.get("discovered_by_stage") == "stage4" else "Stage 3"
+            lines.append(f"### {f.get('finding_id', 'F-000')}: {f.get('title', 'Finding')} ({stage_label}, `{f.get('severity', 'medium')}`)")
+            lines.append("")
+            if f.get("scenario_id"):
+                lines.append(f"- **Scenario**: `{f['scenario_id']}`")
+            if f.get("invariant_broken"):
+                lines.append(f"- **Invariant**: {f['invariant_broken']}")
+            if f.get("location_or_endpoint"):
+                lines.append(f"- **Location / Endpoint**: `{f['location_or_endpoint']}`")
+            if f.get("summary"):
+                lines.append(f"- **Summary**: {f['summary']}")
+            if f.get("replay_observation"):
+                lines.append(f"- **Replay Observation**: {f['replay_observation']}")
+            if f.get("remediation"):
+                lines.append(f"- **Remediation**: {f['remediation']}")
+            lines.append("")
+    else:
+        lines.append("_No verified findings were recorded in this run._")
+        lines.append("")
+
+    clean_s3 = strip_think_tags(stage3_summary)
+    if clean_s3:
+        lines.extend([
+            "## Stage 3 — Fast Sweep Summary",
+            "",
+            clean_s3,
+            "",
+        ])
+
+    clean_s4 = strip_think_tags(stage4_summary)
+    if clean_s4:
+        lines.extend([
+            "## Stage 4 — Deep Escalation Summary",
+            "",
+            clean_s4,
+            "",
+        ])
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# H. Pipeline Runners (4-Stage Hybrid Default + 2-Stage NanoGPT Fallback)
 # ---------------------------------------------------------------------------
 
 def _extract_choice_text(response: Any) -> tuple[str, str]:
@@ -3885,6 +4761,46 @@ def _run_nanogpt_2stage_pipeline(
         return EXIT_OK, report
 
 
+def _validate_stage4_params(
+    *,
+    stage4_temperature: float,
+    stage4_timeout: float,
+    stage3_max_steps: int | None,
+    stage4_max_steps: int | None,
+) -> tuple[float, float, int | None, int | None]:
+    if isinstance(stage4_temperature, bool):
+        raise ValueError("stage4_temperature must be a finite number in [0.0, 2.0]")
+    try:
+        temp_val = float(stage4_temperature)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("stage4_temperature must be a finite number in [0.0, 2.0]") from exc
+    if not math.isfinite(temp_val) or not (0.0 <= temp_val <= 2.0):
+        raise ValueError(f"stage4_temperature must be finite and within [0.0, 2.0], got {stage4_temperature!r}")
+
+    if isinstance(stage4_timeout, bool):
+        raise ValueError("stage4_timeout must be a finite number > 0")
+    try:
+        timeout_val = float(stage4_timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("stage4_timeout must be a finite number > 0") from exc
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise ValueError(f"stage4_timeout must be finite and > 0, got {stage4_timeout!r}")
+
+    s3_steps: int | None = None
+    if stage3_max_steps is not None:
+        if isinstance(stage3_max_steps, bool) or int(stage3_max_steps) < 0:
+            raise ValueError(f"stage3_max_steps must be >= 0, got {stage3_max_steps!r}")
+        s3_steps = int(stage3_max_steps)
+
+    s4_steps: int | None = None
+    if stage4_max_steps is not None:
+        if isinstance(stage4_max_steps, bool) or int(stage4_max_steps) < 0:
+            raise ValueError(f"stage4_max_steps must be >= 0, got {stage4_max_steps!r}")
+        s4_steps = int(stage4_max_steps)
+
+    return temp_val, timeout_val, s3_steps, s4_steps
+
+
 def _run_gemini_3stage_pipeline(
     prompt: str,
     *,
@@ -3908,6 +4824,12 @@ def _run_gemini_3stage_pipeline(
     max_scenario_retries: int,
     max_tools_per_response: int = DEFAULT_MAX_TOOLS_PER_RESPONSE,
     max_network_calls: int = DEFAULT_MAX_NETWORK_CALLS,
+    stage4_escalation: bool = True,
+    stage4_model: str = STAGE4_MODEL,
+    stage4_temperature: float = STAGE4_TEMPERATURE,
+    stage4_timeout: float = STAGE4_TIMEOUT_SECONDS,
+    stage3_max_steps: int | None = None,
+    stage4_max_steps: int | None = None,
     allow_custom_base_url: bool,
     api_key: str | None,
     max_cost_usd: float,
@@ -3921,7 +4843,21 @@ def _run_gemini_3stage_pipeline(
     resolver: Callable[[str], list[str]] | None,
     scratch_base_dir: Path | None,
 ) -> tuple[int, dict[str, Any]]:
-    """Default 3-stage hybrid pipeline: Hydrogen -> Carbon High -> DeepSeek Flash ZDR (Zero-Code-To-NanoGPT)."""
+    """Default 4-stage hybrid funnel: Hydrogen -> Carbon High -> DeepSeek Flash (Fast Sweep) -> DeepSeek :thinking (Deep Escalation)."""
+    stage4_temp_val, stage4_timeout_val, s3_override, s4_override = _validate_stage4_params(
+        stage4_temperature=stage4_temperature,
+        stage4_timeout=stage4_timeout,
+        stage3_max_steps=stage3_max_steps,
+        stage4_max_steps=stage4_max_steps,
+    )
+    stage4_enabled = bool(stage4_escalation)
+    stage3_steps_budget, stage4_steps_budget = _compute_stage_step_budgets(
+        max_steps,
+        stage3_max_steps=s3_override,
+        stage4_max_steps=s4_override,
+        stage4_enabled=stage4_enabled,
+    )
+
     repo_root = Path(repo_path).resolve()
     resolved_mapper, resolved_synthesizer, resolved_agy_bin = resolve_gemini_models(
         repo_root,
@@ -3951,11 +4887,12 @@ def _run_gemini_3stage_pipeline(
         str(redact_with_extra_secrets(u, auth_context_secrets)) for u in auth_context_urls
     ]
 
-    # Exclude --prompt-file from Stage 1 inventory & inject ONLY into Stage 3 messages[0]
+    # Exclude --prompt-file from Stage 1 inventory & inject ONLY into Stage 3/4 messages[0]
     excluded_paths: list[Path] = []
     excluded_prompt_resolved: Path | None = None
     excluded_prompt_rel: str | None = None
     prompt_file_excluded = False
+    prompt_file_custom_loaded = False
     prompt_file_fingerprints: list[str] = []
     stage3_system_prompt = DEFAULT_DYNAMIC_RUNNER_SYSTEM_PROMPT
     if prompt_file is not None:
@@ -3966,6 +4903,7 @@ def _run_gemini_3stage_pipeline(
             raise ValueError(f"Unable to read --prompt-file {prompt_file}: {exc}") from exc
         if pf_text.strip():
             stage3_system_prompt = pf_text
+            prompt_file_custom_loaded = True
         prompt_file_fingerprints = _extract_prompt_fingerprints(pf_text)
         excluded_prompt_resolved = pf_resolved
         excluded_paths.append(pf_resolved)
@@ -3985,8 +4923,10 @@ def _run_gemini_3stage_pipeline(
 
     inventory_path = out_dir / "repo-inventory.json"
     surface_path = out_dir / "security-surface.json"
+    handoff_path = out_dir / "stage3-handoff.json"
     findings_path = out_dir / "redteam-findings.json"
     result_path = out_dir / "redteam-result.md"
+    report_md_path = out_dir / "redteam-report.md"
     report_path = out_dir / "redteam-report.json"
 
     budget = BudgetGuard(max_cost_usd=max_cost_usd, max_steps=max_steps)
@@ -3996,11 +4936,14 @@ def _run_gemini_3stage_pipeline(
         repo_preview = collect_safe_repo_context(repo_root, exclude_paths=excluded_paths)
         scratch.write_file("repo-preview.json", json.dumps(repo_preview, indent=2, sort_keys=True))
 
-        models_summary = {
+        models_summary: dict[str, Any] = {
             "mapper": resolved_mapper,
             "synthesizer": resolved_synthesizer,
             "runner": runner_model,
             "runner_temperature": RUNNER_TEMPERATURE,
+            "escalator": stage4_model,
+            "escalator_temperature": stage4_temp_val,
+            "escalator_timeout_seconds": stage4_timeout_val,
         }
 
         if dry_run:
@@ -4010,6 +4953,7 @@ def _run_gemini_3stage_pipeline(
                     "validated_urls": safe_validated_urls,
                     "auth_context_urls": safe_auth_context_urls,
                     "allow_runner_repo_read": allow_runner_repo_read,
+                    "stage4_enabled": stage4_enabled,
                 },
                 indent=2,
                 sort_keys=True,
@@ -4030,6 +4974,10 @@ def _run_gemini_3stage_pipeline(
                     "zdr_header_confirmed": False,
                     "base_url": safe_base_url,
                     "models": models_summary,
+                    "stage4_enabled": stage4_enabled,
+                    "stage4_status": "dry_run" if stage4_enabled else "disabled",
+                    "stage3_steps_budget": stage3_steps_budget,
+                    "stage4_steps_budget": stage4_steps_budget,
                     "agy_bin": resolved_agy_bin,
                     "allow_runner_repo_read": allow_runner_repo_read,
                     "prompt_file_excluded": prompt_file_excluded,
@@ -4067,21 +5015,40 @@ def _run_gemini_3stage_pipeline(
         stages_completed: list[str] = []
         repo_inventory: dict[str, Any] | None = None
         sanitized_surface: dict[str, Any] | None = None
+        stage3_handoff: dict[str, Any] | None = None
         neutralized_public_refs_count = 0
         call_ledger: dict[str, dict[str, Any]] = {}
         finding_store = VerifiedFindingStore(
             extra_secrets=auth_context_secrets,
             call_ledger=call_ledger,
+            current_stage="stage3",
         )
         result_text = ""
+        stage4_result_text = ""
         prefix_sha256 = ""
         prefix_immutable = True
+        stage4_prefix_sha256 = ""
+        stage4_prefix_immutable = True
+        stage3_steps_used = 0
+        stage4_steps_used = 0
+        stage4_status = "disabled" if not stage4_enabled else "not_started"
+        in_stage4 = False
         witness_hits_count = 0
         witness_url_used: str | None = None
         witness: LocalCallbackWitness | None = None
         ctx: ContextWindowManager | None = None
+        ctx4: ContextWindowManager | None = None
 
         artifacts: dict[str, str] = {"report": str(report_path)}
+
+        def _scenarios_by_id() -> dict[str, dict[str, Any]]:
+            if not isinstance(sanitized_surface, dict):
+                return {}
+            out_map: dict[str, dict[str, Any]] = {}
+            for sc in sanitized_surface.get("verification_scenarios") or ():
+                if isinstance(sc, dict) and str(sc.get("id") or "").strip():
+                    out_map[str(sc["id"]).strip().casefold()] = sc
+            return out_map
 
         try:
             # --- Stage 1: Architecture Mapper (Gemini 4 Hydrogen, read-only) ---
@@ -4176,7 +5143,7 @@ def _run_gemini_3stage_pipeline(
             scratch.write_file("security-surface.json", json.dumps(sanitized_surface, indent=2, sort_keys=True))
             stages_completed.append("synthesizer")
 
-            # --- Stage 3: Dynamic Runner (NanoGPT DeepSeek Flash, no :thinking, Zero-Code-To-NanoGPT) ---
+            # --- Stage 3: Fast Sweep (NanoGPT DeepSeek Flash, no :thinking, Zero-Code-To-NanoGPT) ---
             known_scenario_ids: set[str] = {
                 str(sc.get("id") or "").strip().casefold()
                 for sc in (sanitized_surface.get("verification_scenarios") or [])
@@ -4217,10 +5184,14 @@ def _run_gemini_3stage_pipeline(
                 else "Execute local invariant verification scenarios from `security_surface` using the provided local-only tools, replay any positive observation before calling `record_verified_finding`, and return a concise defensive verification summary."
             )
 
-            # Tool-calling loop (handles single-turn text completion AND sequential tool calls cleanly)
+            finding_store.current_stage = "stage3"
             first_turn = True
             while True:
                 budget.check_before_step()
+                if stage4_enabled and stage3_steps_used >= stage3_steps_budget:
+                    if "runner" not in stages_completed:
+                        stages_completed.append("runner")
+                    break
                 ctx.assert_prefix_immutable()
                 messages = ctx.build_messages(extra_user_prompt=initial_goal_msg if first_turn else None)
                 resp = client.chat_completion(
@@ -4231,9 +5202,11 @@ def _run_gemini_3stage_pipeline(
                     parallel_tool_calls=False,
                 )
                 content_str, tool_calls, _reasoning = _extract_choice_message(resp)
+                clean_s3_content = strip_think_tags(content_str)
                 # Store completed final summary BEFORE record_usage so last-step budget breaches never drop it
                 if not tool_calls:
-                    result_text = str(redact_with_extra_secrets(content_str, auth_context_secrets))
+                    result_text = str(redact_with_extra_secrets(clean_s3_content, auth_context_secrets))
+                stage3_steps_used += 1
                 budget.record_usage(runner_model, resp.get("usage"))
 
                 if not tool_calls:
@@ -4258,11 +5231,11 @@ def _run_gemini_3stage_pipeline(
                     normalized_tool_calls.append(tc_copy)
 
                 # Execute tool calls sequentially and append atomic message group to context
-                assistant_msg: dict[str, Any] = {
+                assistant_msg = strip_reasoning_from_assistant_message({
                     "role": "assistant",
-                    "content": content_str or "",
+                    "content": clean_s3_content,
                     "tool_calls": normalized_tool_calls,
-                }
+                })
                 group_msgs: list[dict[str, Any]] = []
                 if first_turn:
                     group_msgs.append({"role": "user", "content": initial_goal_msg})
@@ -4300,6 +5273,7 @@ def _run_gemini_3stage_pipeline(
                             call_id=tc_id,
                             network_call_counter=network_call_counter,
                             max_network_calls=max_network_calls,
+                            stage="stage3",
                         )
                     group_msgs.append(
                         {
@@ -4320,6 +5294,187 @@ def _run_gemini_3stage_pipeline(
             if witness is not None:
                 witness_hits_count = len(witness.get_hits())
             prefix_immutable = ctx.prefix_digest() == ctx.prefix_sha256
+
+            # Deterministic host-side Stage 3 -> Stage 4 handoff (always built & persisted atomically)
+            stage3_handoff = build_stage3_handoff(
+                sanitized_surface,
+                call_ledger,
+                finding_store,
+                stage3_steps_used=stage3_steps_used,
+                extra_secrets=auth_context_secrets,
+                allowed_cidrs=allowed_cidrs,
+                stage3_steps_budget=stage3_steps_budget,
+                witness_hits_count=witness_hits_count,
+            )
+            atomic_write_json(handoff_path, stage3_handoff)
+            artifacts["stage3_handoff"] = str(handoff_path)
+            scratch.write_file("stage3-handoff.json", json.dumps(stage3_handoff, indent=2, sort_keys=True))
+
+            # --- Stage 4: Deep Escalation (NanoGPT DeepSeek :thinking, temp=0.6, timeout=120s) ---
+            escalation_leads = stage3_handoff.get("escalation_leads") or []
+            if not stage4_enabled:
+                stage4_status = "disabled"
+            elif not escalation_leads:
+                stage4_status = "skipped_no_leads"
+            elif (
+                budget.steps_used >= budget.max_steps
+                or budget.estimated_cost_usd >= budget.max_cost_usd
+                or stage4_steps_budget <= 0
+            ):
+                stage4_status = "skipped_budget_exhausted"
+            else:
+                in_stage4 = True
+                finding_store.current_stage = "stage4"
+                stage4_system_prompt = (
+                    f"{stage3_system_prompt}{STAGE4_ESCALATION_DIRECTIVE_ADDENDUM}"
+                    if prompt_file_custom_loaded
+                    else DEFAULT_STAGE4_ESCALATION_SYSTEM_PROMPT
+                )
+                stage4_handoff_context = (
+                    "Sanitized Stage 3 handoff (`stage3-handoff.json`):\n"
+                    f"```json\n{json.dumps(stage3_handoff, indent=2, sort_keys=True)}\n```"
+                )
+                ctx4 = ContextWindowManager(
+                    system_prompt=stage4_system_prompt,
+                    manifest_context=stage3_user_context,
+                    extra_pinned_messages=[{"role": "user", "content": stage4_handoff_context}],
+                    max_context_tokens=max_context_tokens,
+                )
+                ctx4.assert_prefix_immutable()
+                stage4_prefix_sha256 = ctx4.prefix_sha256
+
+                stage4_scenario_retry_counts: dict[str, int] = {}
+                stage4_goal_msg = (
+                    f"Stage 4 Deep Escalation: investigate the prioritized `escalation_leads` in `stage3-handoff.json` "
+                    f"against authorized local targets using only the confined local tools, replay any newly proven "
+                    f"invariant violation (>= 2 distinct `evidence_call_ids`) before calling `record_verified_finding`, "
+                    f"and return a concise defensive summary.\nFocus: {safe_goal_prompt}"
+                    if safe_goal_prompt
+                    else "Stage 4 Deep Escalation: investigate the prioritized `escalation_leads` in `stage3-handoff.json` "
+                    "using only the confined local tools, replay any newly proven invariant violation (>= 2 distinct "
+                    "`evidence_call_ids`) before calling `record_verified_finding`, and return a concise defensive summary."
+                )
+
+                first_turn4 = True
+                while True:
+                    budget.check_before_step()
+                    if stage4_steps_used >= stage4_steps_budget:
+                        stage4_status = "step_cap_reached"
+                        stages_completed.append("escalator")
+                        break
+                    ctx4.assert_prefix_immutable()
+                    raw_messages4 = ctx4.build_messages(
+                        extra_user_prompt=stage4_goal_msg if first_turn4 else None
+                    )
+                    # Critical DeepSeek :thinking multi-turn hygiene: scrub reasoning keys & <think> blocks
+                    messages4 = [
+                        strip_reasoning_from_assistant_message(m) if m.get("role") == "assistant" else dict(m)
+                        for m in raw_messages4
+                    ]
+                    resp4 = client.chat_completion(
+                        model=stage4_model,
+                        messages=messages4,
+                        temperature=stage4_temp_val,
+                        timeout=stage4_timeout_val,
+                        tools=stage3_tools,
+                        parallel_tool_calls=False,
+                    )
+                    content4_raw, tool_calls4, _reasoning4 = _extract_choice_message(resp4)
+                    clean_content4 = strip_think_tags(content4_raw)
+                    # Save completed Stage 4 summary BEFORE record_usage so last-step budget breaches preserve it
+                    if not tool_calls4:
+                        stage4_result_text = str(
+                            redact_with_extra_secrets(clean_content4, auth_context_secrets)
+                        )
+                    stage4_steps_used += 1
+                    budget.record_usage(stage4_model, resp4.get("usage"))
+
+                    if not tool_calls4:
+                        if first_turn4:
+                            ctx4.append_turn(stage4_goal_msg, stage4_result_text, keep_pinned=False)
+                        else:
+                            ctx4.append_message_group(
+                                [strip_reasoning_from_assistant_message({"role": "assistant", "content": stage4_result_text})],
+                                summary_hint="stage4 final summary",
+                            )
+                        stage4_status = "completed"
+                        stages_completed.append("escalator")
+                        break
+
+                    normalized_tool_calls4: list[dict[str, Any]] = []
+                    for tc_idx, tc in enumerate(tool_calls4):
+                        tc_copy = dict(tc)
+                        tc_id = str(tc_copy.get("id") or "").strip()
+                        if not tc_id:
+                            tc_id = f"call_s4_{budget.steps_used}_{tc_idx}"
+                            tc_copy["id"] = tc_id
+                        normalized_tool_calls4.append(tc_copy)
+
+                    assistant_msg4 = strip_reasoning_from_assistant_message({
+                        "role": "assistant",
+                        "content": clean_content4,
+                        "tool_calls": normalized_tool_calls4,
+                    })
+                    group_msgs4: list[dict[str, Any]] = []
+                    if first_turn4:
+                        group_msgs4.append({"role": "user", "content": stage4_goal_msg})
+                    group_msgs4.append(assistant_msg4)
+                    tool_names_used4: list[str] = []
+
+                    for tc_idx, tc in enumerate(normalized_tool_calls4):
+                        tc_id = str(tc["id"])
+                        fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        fn_name = str(fn_obj.get("name") or tc.get("name") or "")
+                        fn_args = fn_obj.get("arguments") if "arguments" in fn_obj else tc.get("arguments", {})
+                        tool_names_used4.append(fn_name)
+                        if tc_idx >= max_tools_per_response:
+                            tool_out4: dict[str, Any] = {
+                                "error": "per_response_tool_cap_exceeded",
+                                "max_tools_per_response": max_tools_per_response,
+                                "message": f"Exceeded maximum of {max_tools_per_response} tool calls in a single response.",
+                            }
+                        else:
+                            tool_out4 = _dispatch_stage3_tool(
+                                fn_name,
+                                fn_args,
+                                witness=witness,
+                                finding_store=finding_store,
+                                allowed_ports=allowed_ports,
+                                allowed_cidrs=allowed_cidrs,
+                                resolver=resolver,
+                                scenario_retry_counts=stage4_scenario_retry_counts,
+                                max_scenario_retries=max_scenario_retries,
+                                allow_runner_repo_read=allow_runner_repo_read,
+                                repo_path=repo_root,
+                                excluded_paths=excluded_paths,
+                                known_scenario_ids=known_scenario_ids,
+                                call_ledger=call_ledger,
+                                call_id=tc_id,
+                                network_call_counter=network_call_counter,
+                                max_network_calls=max_network_calls,
+                                stage="stage4",
+                            )
+                        group_msgs4.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "name": fn_name,
+                                "content": json.dumps(tool_out4, sort_keys=True),
+                            }
+                        )
+
+                    ctx4.append_message_group(
+                        group_msgs4,
+                        summary_hint=f"stage4 tools={','.join(tool_names_used4)}",
+                    )
+                    ctx4.assert_prefix_immutable()
+                    first_turn4 = False
+
+                stage4_prefix_immutable = ctx4.prefix_digest() == ctx4.prefix_sha256
+                in_stage4 = False
+
+            if witness is not None:
+                witness_hits_count = len(witness.get_hits())
 
         except Exception as exc:
             if isinstance(exc, BudgetExceededError):
@@ -4343,6 +5498,9 @@ def _run_gemini_3stage_pipeline(
                 status_label = "internal_error"
                 reason_label = "internal error"
 
+            if in_stage4:
+                stage4_status = status_label
+
             if witness is not None:
                 try:
                     witness_hits_count = len(witness.get_hits())
@@ -4361,28 +5519,79 @@ def _run_gemini_3stage_pipeline(
                     redact_with_extra_secrets(sanitized_surface, auth_context_secrets),
                 )
                 artifacts["security_surface"] = str(surface_path)
+            if stage3_handoff is not None and "stage3_handoff" not in artifacts:
+                atomic_write_json(
+                    handoff_path,
+                    redact_with_extra_secrets(stage3_handoff, auth_context_secrets),
+                )
+                artifacts["stage3_handoff"] = str(handoff_path)
 
             redacted_error = str(
                 redact_with_extra_secrets(client._sanitize_error(str(exc)), auth_context_secrets)
+            )
+            consolidated, s3_f_count, s4_f_count = consolidate_findings(
+                finding_store.findings,
+                scenarios_by_id=_scenarios_by_id(),
             )
             findings_payload = redact_with_extra_secrets(
                 {
                     "run_id": run_id,
                     "partial": True,
-                    "verified_findings": finding_store.findings,
+                    "verified_findings": consolidated,
+                    "stage3_count": s3_f_count,
+                    "stage4_count": s4_f_count,
+                    "total_count": len(consolidated),
                     "rejected_findings_count": finding_store.rejected_count,
                 },
                 auth_context_secrets,
             )
             atomic_write_json(findings_path, findings_payload)
             artifacts["findings"] = str(findings_path)
+
+            combined_partial_result = result_text
+            if stage4_result_text:
+                combined_partial_result = (
+                    f"{result_text}\n\n## Stage 4 — Deep Escalation Summary\n\n{stage4_result_text}"
+                    if result_text
+                    else stage4_result_text
+                )
             partial_result = (
-                result_text
-                if result_text
+                combined_partial_result
+                if combined_partial_result
                 else f"# Partial Redteam Result\n\nStopped by {reason_label} (completed stages: {', '.join(stages_completed) or 'none'}): {redacted_error}\n"
             )
             atomic_write_text(result_path, str(redact_with_extra_secrets(partial_result, auth_context_secrets)))
             artifacts["result"] = str(result_path)
+
+            report_md = render_redteam_report_md(
+                run_id=run_id,
+                status=status_label,
+                partial=True,
+                models=models_summary,
+                stages_completed=stages_completed,
+                stage4_enabled=stage4_enabled,
+                stage4_status=stage4_status,
+                stage3_steps_used=stage3_steps_used,
+                stage3_steps_budget=stage3_steps_budget,
+                stage4_steps_used=stage4_steps_used,
+                stage4_steps_budget=stage4_steps_budget,
+                neutralized_public_refs_count=neutralized_public_refs_count,
+                stage3_handoff=stage3_handoff,
+                consolidated_findings=consolidated,
+                stage3_findings_count=s3_f_count,
+                stage4_findings_count=s4_f_count,
+                rejected_findings_count=finding_store.rejected_count,
+                budget_dict=budget.to_dict(),
+                stage3_summary=result_text,
+                stage4_summary=stage4_result_text,
+                error_message=redacted_error,
+            )
+            atomic_write_text(report_md_path, str(redact_with_extra_secrets(report_md, auth_context_secrets)))
+            artifacts["report_md"] = str(report_md_path)
+
+            escalation_leads_count = (
+                len(stage3_handoff.get("escalation_leads") or []) if isinstance(stage3_handoff, dict) else 0
+            )
             report = redact_with_extra_secrets(
                 {
                     "run_id": run_id,
@@ -4395,16 +5604,26 @@ def _run_gemini_3stage_pipeline(
                     "zdr_header_confirmed": client.zdr_header_confirmed,
                     "base_url": safe_base_url,
                     "models": models_summary,
+                    "stage4_enabled": stage4_enabled,
+                    "stage4_status": stage4_status,
+                    "stage3_steps_budget": stage3_steps_budget,
+                    "stage4_steps_budget": stage4_steps_budget,
+                    "stage3_steps_used": stage3_steps_used,
+                    "stage4_steps_used": stage4_steps_used,
+                    "escalation_leads_count": escalation_leads_count,
                     "allow_runner_repo_read": allow_runner_repo_read,
                     "prompt_file_excluded": prompt_file_excluded,
                     "stages_completed": stages_completed,
                     "neutralized_public_refs_count": neutralized_public_refs_count,
-                    "verified_findings_count": len(finding_store.findings),
+                    "verified_findings_count": len(consolidated),
+                    "stage3_findings_count": s3_f_count,
+                    "stage4_findings_count": s4_f_count,
                     "rejected_findings_count": finding_store.rejected_count,
                     "witness_hits_count": witness_hits_count,
                     "validated_urls": safe_validated_urls,
                     "auth_context_urls": safe_auth_context_urls,
                     "prefix_sha256": prefix_sha256,
+                    "stage4_prefix_sha256": stage4_prefix_sha256,
                     "excluded_sensitive_count": repo_preview["excluded_sensitive_count"],
                     "budget": budget.to_dict(),
                     "artifacts": artifacts,
@@ -4417,20 +5636,64 @@ def _run_gemini_3stage_pipeline(
             if witness is not None:
                 witness.stop()
 
-        # Normal completion: write redacted atomic findings, result, and report
+        # Normal completion: consolidate & write redacted atomic findings, result, report.md, and report.json
+        consolidated, s3_f_count, s4_f_count = consolidate_findings(
+            finding_store.findings,
+            scenarios_by_id=_scenarios_by_id(),
+        )
         findings_payload = redact_with_extra_secrets(
             {
                 "run_id": run_id,
                 "partial": False,
-                "verified_findings": finding_store.findings,
+                "verified_findings": consolidated,
+                "stage3_count": s3_f_count,
+                "stage4_count": s4_f_count,
+                "total_count": len(consolidated),
                 "rejected_findings_count": finding_store.rejected_count,
             },
             auth_context_secrets,
         )
         atomic_write_json(findings_path, findings_payload)
         artifacts["findings"] = str(findings_path)
-        atomic_write_text(result_path, str(redact_with_extra_secrets(result_text, auth_context_secrets)))
+
+        combined_result = result_text
+        if stage4_result_text:
+            combined_result = (
+                f"{result_text}\n\n## Stage 4 — Deep Escalation Summary\n\n{stage4_result_text}"
+                if result_text
+                else stage4_result_text
+            )
+        atomic_write_text(result_path, str(redact_with_extra_secrets(combined_result, auth_context_secrets)))
         artifacts["result"] = str(result_path)
+
+        report_md = render_redteam_report_md(
+            run_id=run_id,
+            status="ok",
+            partial=False,
+            models=models_summary,
+            stages_completed=stages_completed,
+            stage4_enabled=stage4_enabled,
+            stage4_status=stage4_status,
+            stage3_steps_used=stage3_steps_used,
+            stage3_steps_budget=stage3_steps_budget,
+            stage4_steps_used=stage4_steps_used,
+            stage4_steps_budget=stage4_steps_budget,
+            neutralized_public_refs_count=neutralized_public_refs_count,
+            stage3_handoff=stage3_handoff,
+            consolidated_findings=consolidated,
+            stage3_findings_count=s3_f_count,
+            stage4_findings_count=s4_f_count,
+            rejected_findings_count=finding_store.rejected_count,
+            budget_dict=budget.to_dict(),
+            stage3_summary=result_text,
+            stage4_summary=stage4_result_text,
+        )
+        atomic_write_text(report_md_path, str(redact_with_extra_secrets(report_md, auth_context_secrets)))
+        artifacts["report_md"] = str(report_md_path)
+
+        escalation_leads_count = (
+            len(stage3_handoff.get("escalation_leads") or []) if isinstance(stage3_handoff, dict) else 0
+        )
         report = redact_with_extra_secrets(
             {
                 "run_id": run_id,
@@ -4442,17 +5705,28 @@ def _run_gemini_3stage_pipeline(
                 "zdr_header_confirmed": client.zdr_header_confirmed,
                 "base_url": safe_base_url,
                 "models": models_summary,
+                "stage4_enabled": stage4_enabled,
+                "stage4_status": stage4_status,
+                "stage3_steps_budget": stage3_steps_budget,
+                "stage4_steps_budget": stage4_steps_budget,
+                "stage3_steps_used": stage3_steps_used,
+                "stage4_steps_used": stage4_steps_used,
+                "escalation_leads_count": escalation_leads_count,
                 "allow_runner_repo_read": allow_runner_repo_read,
                 "prompt_file_excluded": prompt_file_excluded,
                 "stages_completed": stages_completed,
                 "neutralized_public_refs_count": neutralized_public_refs_count,
-                "verified_findings_count": len(finding_store.findings),
+                "verified_findings_count": len(consolidated),
+                "stage3_findings_count": s3_f_count,
+                "stage4_findings_count": s4_f_count,
                 "rejected_findings_count": finding_store.rejected_count,
                 "witness_hits_count": witness_hits_count,
                 "validated_urls": safe_validated_urls,
                 "auth_context_urls": safe_auth_context_urls,
                 "prefix_sha256": prefix_sha256,
                 "prefix_immutable": prefix_immutable,
+                "stage4_prefix_sha256": stage4_prefix_sha256,
+                "stage4_prefix_immutable": stage4_prefix_immutable,
                 "excluded_sensitive_count": repo_preview["excluded_sensitive_count"],
                 "budget": budget.to_dict(),
                 "artifacts": artifacts,
@@ -4486,6 +5760,12 @@ def run_pipeline(
     max_scenario_retries: int = DEFAULT_MAX_SCENARIO_RETRIES,
     max_tools_per_response: int = DEFAULT_MAX_TOOLS_PER_RESPONSE,
     max_network_calls: int = DEFAULT_MAX_NETWORK_CALLS,
+    stage4_escalation: bool = True,
+    stage4_model: str = STAGE4_MODEL,
+    stage4_temperature: float = STAGE4_TEMPERATURE,
+    stage4_timeout: float = STAGE4_TIMEOUT_SECONDS,
+    stage3_max_steps: int | None = None,
+    stage4_max_steps: int | None = None,
     base_url: str = DEFAULT_BASE_URL,
     allow_custom_base_url: bool = False,
     api_key: str | None = None,
@@ -4500,7 +5780,7 @@ def run_pipeline(
     resolver: Callable[[str], list[str]] | None = None,
     scratch_base_dir: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Execute the /redteam pipeline in default 3-stage hybrid mode ('gemini') or 2-stage fallback ('nanogpt')."""
+    """Execute the /redteam pipeline in default 4-stage hybrid funnel ('gemini') or 2-stage fallback ('nanogpt')."""
     mode = str(planner_mode or DEFAULT_PLANNER_MODE).strip().lower()
     if mode not in PLANNER_MODES:
         raise ValueError(f"Unsupported planner_mode {planner_mode!r}; expected one of {PLANNER_MODES}")
@@ -4596,6 +5876,12 @@ def run_pipeline(
         max_scenario_retries=max_scenario_retries,
         max_tools_per_response=max_tools_per_response,
         max_network_calls=max_network_calls,
+        stage4_escalation=stage4_escalation,
+        stage4_model=stage4_model,
+        stage4_temperature=stage4_temperature,
+        stage4_timeout=stage4_timeout,
+        stage3_max_steps=stage3_max_steps,
+        stage4_max_steps=stage4_max_steps,
         allow_custom_base_url=allow_custom_base_url,
         api_key=api_key,
         max_cost_usd=max_cost_usd,
@@ -4677,13 +5963,43 @@ def self_test() -> int:
     assert "migrations/001_rls.sql" in clean_blob
     assert "http://127.0.0.1:19999/probe/1" in clean_blob
 
-    # 4. ContextWindowManager immutability across >8 turns
+    # 4. ContextWindowManager immutability across >8 turns (2-msg Stage 3 & 3-msg Stage 4)
     cwm = ContextWindowManager("sys-prompt", "manifest-body", max_context_tokens=2000, prune_interval=8)
     initial_prefix = cwm.build_messages()[:2]
     for i in range(10):
         cwm.append_turn(f"user turn {i}", f"assistant turn {i}", keep_pinned=(i == 0))
     assert cwm.build_messages()[:2] == initial_prefix
     assert cwm.prune_count >= 1
+
+    cwm4 = ContextWindowManager(
+        "stage4-sys",
+        "stage4-surface",
+        extra_pinned_messages=[{"role": "user", "content": "stage3-handoff-json"}],
+        max_context_tokens=2000,
+        prune_interval=8,
+    )
+    initial_prefix4 = cwm4.build_messages()[:3]
+    for i in range(10):
+        cwm4.append_turn(f"s4 user {i}", f"s4 assistant {i}", keep_pinned=False)
+    assert cwm4.build_messages()[:3] == initial_prefix4
+    assert cwm4.prefix_digest() == cwm4.prefix_sha256
+
+    # 4b. :thinking multi-turn reasoning scrubbing
+    assert strip_think_tags("<think>secret</think>\nVisible") == "Visible"
+    assert strip_think_tags("Before<THINK>unclosed secret") == "Before"
+    scrubbed_msg = strip_reasoning_from_assistant_message({
+        "role": "assistant",
+        "content": "<think>internal</think>\nProceeding",
+        "reasoning_content": "hidden",
+        "reasoning": "hidden2",
+        "thinking": "hidden3",
+        "tool_calls": [{"type": "function", "function": {"name": "local_http_request", "arguments": "{}"}}],
+    })
+    assert "reasoning_content" not in scrubbed_msg
+    assert "reasoning" not in scrubbed_msg
+    assert "thinking" not in scrubbed_msg
+    assert scrubbed_msg["content"] == "Proceeding"
+    assert scrubbed_msg["tool_calls"][0]["id"]
 
     # 5. ZDR fail-closed (no fallback)
     zdr_calls = 0
@@ -4765,18 +6081,26 @@ def self_test() -> int:
                 return 0, json.dumps({"status": "SUCCESS", "structured_output": inv}), ""
             return 0, json.dumps({"status": "SUCCESS", "structured_output": raw_surf}), ""
 
-        nanogpt_calls: list[dict[str, Any]] = []
+        nanogpt_calls: list[tuple[dict[str, Any], float]] = []
 
         def mock_runner_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float):
-            nanogpt_calls.append(payload)
-            assert payload["model"] == RUNNER_MODEL
-            assert ":thinking" not in payload["model"]
-            assert payload.get("temperature") == RUNNER_TEMPERATURE
+            nanogpt_calls.append((payload, timeout))
             blob = json.dumps(payload)
             assert "UNIQUE_SOURCE_CODE_SENTINEL" not in blob
             assert "suivi-nc.fr" not in blob
+            if len(nanogpt_calls) == 1:
+                assert payload["model"] == RUNNER_MODEL
+                assert ":thinking" not in payload["model"]
+                assert payload.get("temperature") == RUNNER_TEMPERATURE
+                content = "# Dynamic Verification Summary\nStage 3 fast sweep completed.\n"
+            else:
+                assert payload["model"] == STAGE4_MODEL
+                assert payload.get("temperature") == STAGE4_TEMPERATURE
+                assert timeout == STAGE4_TIMEOUT_SECONDS
+                assert "stage3-handoff.json" in payload["messages"][2]["content"]
+                content = "<think>deep thought</think>\n# Stage 4 Escalation Summary\nNo new violations.\n"
             body = {
-                "choices": [{"message": {"content": "# Dynamic Verification Summary\nAll local invariants verified.\n"}}],
+                "choices": [{"message": {"content": content}}],
                 "usage": {"prompt_tokens": 200, "completion_tokens": 80, "cached_tokens": 40},
             }
             return 200, {"X-NanoGPT-ZDR-Enforced": "true"}, json.dumps(body)
@@ -4793,12 +6117,15 @@ def self_test() -> int:
         )
         assert code_h == EXIT_OK, rep_h
         assert rep_h["planner_mode"] == "gemini"
+        assert rep_h["stage4_status"] == "completed", rep_h
         assert gemini_models_seen == ["gemini-4-hydrogen-low", "gemini-4-carbon-high"], gemini_models_seen
-        assert len(nanogpt_calls) == 1
+        assert len(nanogpt_calls) == 2
         assert (out_hybrid / "repo-inventory.json").is_file()
         assert (out_hybrid / "security-surface.json").is_file()
+        assert (out_hybrid / "stage3-handoff.json").is_file()
         assert (out_hybrid / "redteam-findings.json").is_file()
         assert (out_hybrid / "redteam-result.md").is_file()
+        assert (out_hybrid / "redteam-report.md").is_file()
         assert (out_hybrid / "redteam-report.json").is_file()
 
         # Backward-compatible 2-stage NanoGPT fallback
@@ -4872,7 +6199,7 @@ def _env_int(name: str, default: int) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Gearbox 3-stage hybrid defensive pipeline runner (/redteam): Hydrogen -> Carbon High -> DeepSeek Flash ZDR."
+        description="Gearbox 4-stage hybrid defensive pipeline runner (/redteam): Hydrogen -> Carbon High -> DeepSeek Flash -> DeepSeek :thinking."
     )
     ap.add_argument("prompt_parts", nargs="*", help="Prompt/goal text (alternative to --prompt/--prompt-file).")
     ap.add_argument("--prompt", default="", help="Prompt/goal text.")
@@ -4880,13 +6207,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt-file",
         type=Path,
         default=None,
-        help="Read external Stage 3 system prompt (in --planner gemini, excluded from Stage 1 scan and injected ONLY as Stage 3 messages[0]).",
+        help="Read external Stage 3/4 system prompt (in --planner gemini, excluded from Stage 1 scan and injected ONLY as Stage 3/4 messages[0]).",
     )
     ap.add_argument(
         "--planner",
         choices=PLANNER_MODES,
         default=DEFAULT_PLANNER_MODE,
-        help="Pipeline mode: 'gemini' (default 3-stage Hydrogen -> Carbon High -> DeepSeek Flash) or 'nanogpt' (legacy 2-stage).",
+        help="Pipeline mode: 'gemini' (default 4-stage Hydrogen -> Carbon High -> DeepSeek Flash -> DeepSeek :thinking) or 'nanogpt' (legacy 2-stage).",
     )
     ap.add_argument(
         "--mapper-model",
@@ -4957,7 +6284,41 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--implementer-model",
         default=IMPLEMENTER_MODEL,
-        help="Stage 3 Dynamic Runner model (or Stage 2 implementer in --planner nanogpt).",
+        help="Stage 3 Fast Sweep model (or Stage 2 implementer in --planner nanogpt).",
+    )
+    ap.add_argument(
+        "--no-stage4-escalation",
+        action="store_true",
+        help="Disable Stage 4 Deep Escalation (:thinking) in --planner gemini mode.",
+    )
+    ap.add_argument(
+        "--stage4-model",
+        default=STAGE4_MODEL,
+        help="Stage 4 Deep Escalation model (default deepseek/deepseek-v4.1-flash-1017-uncensored:thinking).",
+    )
+    ap.add_argument(
+        "--stage4-temperature",
+        type=float,
+        default=STAGE4_TEMPERATURE,
+        help="Stage 4 Deep Escalation sampling temperature (default 0.6; finite within [0.0, 2.0]).",
+    )
+    ap.add_argument(
+        "--stage4-timeout",
+        type=float,
+        default=STAGE4_TIMEOUT_SECONDS,
+        help="Stage 4 Deep Escalation HTTP timeout in seconds (default 120.0).",
+    )
+    ap.add_argument(
+        "--stage3-max-steps",
+        type=int,
+        default=None,
+        help="Optional override for Stage 3 Fast Sweep step budget (default ~65%% of --max-steps).",
+    )
+    ap.add_argument(
+        "--stage4-max-steps",
+        type=int,
+        default=None,
+        help="Optional override for Stage 4 Deep Escalation step budget (bounded by shared cumulative --max-steps).",
     )
     ap.add_argument("--base-url", default=None)
     ap.add_argument(
@@ -5016,6 +6377,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError(f"max_scenario_retries must be >= 1, got {args.max_scenario_retries!r}")
         if not (0 <= args.witness_port <= 65535):
             raise ValueError(f"witness_port must be 0..65535, got {args.witness_port!r}")
+        _validate_stage4_params(
+            stage4_temperature=args.stage4_temperature,
+            stage4_timeout=args.stage4_timeout,
+            stage3_max_steps=args.stage3_max_steps,
+            stage4_max_steps=args.stage4_max_steps,
+        )
     except ValueError as exc:
         print(f"ERROR: invalid numeric configuration: {redact.redact_text(str(exc))}", file=sys.stderr)
         return EXIT_USAGE
@@ -5065,6 +6432,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             witness_port=args.witness_port,
             no_witness=args.no_witness,
             max_scenario_retries=args.max_scenario_retries,
+            stage4_escalation=not args.no_stage4_escalation,
+            stage4_model=args.stage4_model,
+            stage4_temperature=args.stage4_temperature,
+            stage4_timeout=args.stage4_timeout,
+            stage3_max_steps=args.stage3_max_steps,
+            stage4_max_steps=args.stage4_max_steps,
             base_url=base_url,
             allow_custom_base_url=args.allow_custom_base_url,
             max_cost_usd=max_cost_usd,
