@@ -176,6 +176,7 @@
     "./skills/test-harden",
     "./skills/clean-tests",
     "./skills/security-audit",
+    "./skills/redteam",
     "./skills/skill-doctor",
     "./skills/asset-image",
     "./skills/pixel-art",

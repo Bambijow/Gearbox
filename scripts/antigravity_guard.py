@@ -24,7 +24,7 @@ SCRIPTS = {
     "gemini_claude_router.py", "gemini_worker.py", "guard_mutation_proof.py",
     "inspect_run.py", "investigation_plan.py", "invocation_fingerprint.py",
     "issue_preflight.py", "migrate_legacy.py", "model_router.py",
-    "optimization_holdout.py", "orchestrator_guard.py", "plan_guard.py",
+    "nanogpt_redteam.py", "optimization_holdout.py", "orchestrator_guard.py", "plan_guard.py",
     "pr_body_guard.py", "pr_relevance.py", "pr_report_guard.py", "precompute.py",
     "probe_plan.py", "product_quality_router.py", "quality_depth.py",
     "quality_plan.py", "readonly_pack.py", "reconstruction.py", "redact.py",

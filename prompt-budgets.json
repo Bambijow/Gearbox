@@ -98,6 +98,10 @@
       "max_bytes": 5632,
       "class": "risk-specialist"
     },
+    "redteam": {
+      "max_bytes": 4096,
+      "class": "risk-specialist"
+    },
     "skill-doctor": {
       "max_bytes": 5120,
       "class": "maintenance"
