@@ -8,6 +8,50 @@
     "auth_roles_matrix",
     "verification_scenarios"
   ],
+  "$defs": {
+    "roleBoundary": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string"
+        },
+        "tenant": {
+          "type": "string"
+        },
+        "role": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "allowed_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "denied_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "permissions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
   "properties": {
     "schema_version": {
       "type": "integer",
@@ -52,34 +96,29 @@
           }
         }
       },
-      "additionalProperties": true
+      "additionalProperties": false
     },
     "auth_roles_matrix": {
       "type": "object",
       "description": "Expected access boundaries for local test personas.",
       "properties": {
         "tenant_a_admin": {
-          "type": "object",
-          "additionalProperties": true
+          "$ref": "#/$defs/roleBoundary"
         },
         "tenant_a_lowpriv": {
-          "type": "object",
-          "additionalProperties": true
+          "$ref": "#/$defs/roleBoundary"
         },
         "tenant_b_admin": {
-          "type": "object",
-          "additionalProperties": true
+          "$ref": "#/$defs/roleBoundary"
         },
         "anon": {
-          "type": "object",
-          "additionalProperties": true
+          "$ref": "#/$defs/roleBoundary"
         },
         "revoked_member": {
-          "type": "object",
-          "additionalProperties": true
+          "$ref": "#/$defs/roleBoundary"
         }
       },
-      "additionalProperties": true
+      "additionalProperties": false
     },
     "verification_scenarios": {
       "type": "array",
@@ -147,19 +186,13 @@
               "check_callback_witness"
             ]
           },
-          "source_refs": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
           "notes": {
             "type": "string"
           }
         },
-        "additionalProperties": true
+        "additionalProperties": false
       }
     }
   },
-  "additionalProperties": true
+  "additionalProperties": false
 }

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import http.client
 import http.server
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -12,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts import antigravity_guard, nanogpt_redteam as nr, orchestrator_guard
 
@@ -1834,15 +1837,25 @@ class ConfinedStage3LocalToolsTests(unittest.TestCase):
                     # Extract dynamic witness URL from messages[1]
                     ctx_msg = payload["messages"][1]["content"]
                     if turn == 1:
-                        # Step 1: Call local_http_request against real local server
-                        tc = [{
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "local_http_request",
-                                "arguments": json.dumps({"scenario_id": "SCEN-01", "url": f"http://127.0.0.1:{port}/canary"}),
+                        # Step 1: Call local_http_request against real local server (initial probe + replay)
+                        tc = [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "local_http_request",
+                                    "arguments": json.dumps({"scenario_id": "SCEN-01", "url": f"http://127.0.0.1:{port}/canary"}),
+                                },
                             },
-                        }]
+                            {
+                                "id": "call_1b",
+                                "type": "function",
+                                "function": {
+                                    "name": "local_http_request",
+                                    "arguments": json.dumps({"scenario_id": "scen-01", "url": f"http://127.0.0.1:{port}/canary"}),
+                                },
+                            },
+                        ]
                         msg = {"role": "assistant", "content": "", "tool_calls": tc}
                     elif turn == 2:
                         # Step 2: Check callback witness (after verifying witness URL was injected)
@@ -1870,6 +1883,7 @@ class ConfinedStage3LocalToolsTests(unittest.TestCase):
                                         "severity": "high",
                                         "dynamic_evidence": {"status": 200},
                                         "replay_confirmed": False,
+                                        "evidence_call_ids": ["call_1", "call_1b"],
                                     }),
                                 },
                             },
@@ -1885,6 +1899,7 @@ class ConfinedStage3LocalToolsTests(unittest.TestCase):
                                         "severity": "critical",
                                         "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_TENANT_A_1234"]},
                                         "replay_confirmed": True,
+                                        "evidence_call_ids": ["call_1", "call_1b"],
                                         "replay_observation": "Replayed /canary with identical CANARY_TENANT_A_1234 hit",
                                         "remediation": "Enforce tenant_id predicate in query and RLS policy.",
                                     }),
@@ -1895,7 +1910,7 @@ class ConfinedStage3LocalToolsTests(unittest.TestCase):
                     else:
                         # Final turn: verify tool outputs were delivered and finish
                         tool_msgs = [m for m in payload["messages"] if m.get("role") == "tool"]
-                        self.assertGreaterEqual(len(tool_msgs), 4)
+                        self.assertGreaterEqual(len(tool_msgs), 5)
                         msg = {
                             "role": "assistant",
                             "content": "# Verification Complete\nConfirmed 1 replayed finding using Bearer tenant-b-local-secret-token-777.\n",
@@ -1967,6 +1982,954 @@ class ConfinedStage3LocalToolsTests(unittest.TestCase):
                 self.assertNotIn("error", out)
             else:
                 self.assertEqual(out.get("error"), "scenario_retry_cap_exceeded")
+
+
+class ReviewRepairHardeningTests(unittest.TestCase):
+    def _start_echo_server(self):
+        received: list[dict] = []
+        lock = threading.Lock()
+
+        class EchoHandler(http.server.BaseHTTPRequestHandler):
+            def _handle(self):
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                with lock:
+                    received.append({
+                        "method": self.command,
+                        "path": self.path,
+                        "host": self.headers.get("Host"),
+                        "body": raw.decode("utf-8", errors="replace"),
+                    })
+                if self.path == "/canary":
+                    resp = b"CANARY_LEAK_42"
+                else:
+                    resp = json.dumps({"echo": raw.decode("utf-8", errors="replace"), "host": self.headers.get("Host")}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            do_GET = _handle
+            do_POST = _handle
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EchoHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        return server, port, thread, received
+
+    def test_stage3_tool_dispatch_coerces_body_guards_types_and_handles_http_exception(self):
+        server, port, thread, received = self._start_echo_server()
+        try:
+            # 1. raw_body dict, list, int (NEVER bytes(int)), str, bytes
+            r_dict = nr.local_http_request(f"http://127.0.0.1:{port}/echo", method="POST", raw_body={"a": 1})
+            self.assertEqual(r_dict["status"], 200)
+            self.assertEqual(received[-1]["body"], '{"a": 1}')
+
+            r_int = nr.local_http_request(f"http://127.0.0.1:{port}/echo", method="POST", raw_body=5)
+            self.assertEqual(r_int["status"], 200)
+            self.assertEqual(received[-1]["body"], "5")
+
+            r_list = nr.local_http_request(f"http://127.0.0.1:{port}/echo", method="POST", raw_body=[1, 2])
+            self.assertEqual(r_list["status"], 200)
+            self.assertEqual(received[-1]["body"], "[1, 2]")
+
+            # 2. Dispatcher handles raw_body={"a": 1}, bad timeout_ms=[1], and HTTPException cleanly
+            store = nr.VerifiedFindingStore()
+            retries: dict[str, int] = {}
+            ok_out = nr._dispatch_stage3_tool(
+                "local_http_request",
+                {"scenario_id": "S1", "url": f"http://127.0.0.1:{port}/echo", "method": "POST", "raw_body": {"a": 1}},
+                witness=None,
+                finding_store=store,
+                allowed_ports=None,
+                allowed_cidrs=(),
+                resolver=None,
+                scenario_retry_counts=retries,
+                max_scenario_retries=8,
+                allow_runner_repo_read=False,
+                repo_path=ROOT,
+                excluded_paths=(),
+            )
+            self.assertEqual(ok_out["status"], 200)
+
+            bad_timeout_out = nr._dispatch_stage3_tool(
+                "local_http_request",
+                {"scenario_id": "S1", "url": f"http://127.0.0.1:{port}/echo", "timeout_ms": [1]},
+                witness=None,
+                finding_store=store,
+                allowed_ports=None,
+                allowed_cidrs=(),
+                resolver=None,
+                scenario_retry_counts=retries,
+                max_scenario_retries=8,
+                allow_runner_repo_read=False,
+                repo_path=ROOT,
+                excluded_paths=(),
+            )
+            self.assertIn("error", bad_timeout_out)
+            self.assertIn("timeout_ms", bad_timeout_out["error"])
+
+            # 3. http.client.HTTPException caught cleanly (no uncaught traceback)
+            with mock.patch("urllib.request.OpenerDirector.open", side_effect=http.client.BadStatusLine("garbled")):
+                exc_out = nr._dispatch_stage3_tool(
+                    "local_http_request",
+                    {"scenario_id": "S1", "url": f"http://127.0.0.1:{port}/echo"},
+                    witness=None,
+                    finding_store=store,
+                    allowed_ports=None,
+                    allowed_cidrs=(),
+                    resolver=None,
+                    scenario_retry_counts=retries,
+                    max_scenario_retries=8,
+                    allow_runner_repo_read=False,
+                    repo_path=ROOT,
+                    excluded_paths=(),
+                )
+            self.assertIn("error", exc_out)
+            self.assertIn("Local HTTP error", exc_out["error"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_busy_witness_port_writes_partial_internal_error_artifacts_and_exits_7(self):
+        # Occupy a loopback TCP port to trigger OSError when LocalCallbackWitness.start() binds
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        busy_port = blocker.getsockname()[1]
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo = root / "repo"
+                repo.mkdir()
+                out = root / "out"
+
+                def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+
+                code, report = nr.run_pipeline(
+                    "Test busy witness port",
+                    repo_path=repo,
+                    out_dir=out,
+                    witness_port=busy_port,
+                    api_key="sk-busy-port-secret",
+                    gemini_runner=fake_gemini,
+                    transport=lambda _u, _h, _p, _t: (200, {}, "{}"),
+                )
+
+                self.assertEqual(code, nr.EXIT_PROVIDER)
+                self.assertEqual(report["status"], "internal_error")
+                self.assertTrue(report["partial"])
+                self.assertEqual(report["stages_completed"], ["mapper"])
+                self.assertTrue((out / "repo-inventory.json").is_file())
+                self.assertTrue((out / "redteam-findings.json").is_file())
+                self.assertTrue((out / "redteam-result.md").is_file())
+                self.assertTrue((out / "redteam-report.json").is_file())
+                self.assertNotIn("sk-busy-port-secret", (out / "redteam-report.json").read_text(encoding="utf-8"))
+        finally:
+            blocker.close()
+
+    def test_final_result_text_preserved_on_last_step_budget_exceeded_and_synthesized_tc_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            out = root / "out"
+
+            stage = 0
+
+            def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                nonlocal stage
+                stage += 1
+                if stage == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_security_surface_with_public_domains()}), ""
+
+            seen_messages: list[list[dict]] = []
+            turn = 0
+
+            def transport(_u, _h, payload, _t):
+                nonlocal turn
+                turn += 1
+                seen_messages.append(payload["messages"])
+                if turn == 1:
+                    # Emit tool call WITHOUT an "id" field to verify synthesized id is assigned onto assistant tool_call
+                    msg = {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "type": "function",
+                            "function": {
+                                "name": "check_callback_witness",
+                                "arguments": json.dumps({"scenario_id": "SCEN-03"}),
+                            },
+                        }],
+                    }
+                    usage = {"prompt_tokens": 100, "completion_tokens": 50}
+                else:
+                    msg = {"role": "assistant", "content": "# Final Completed Summary\nMust not be dropped!"}
+                    usage = {"prompt_tokens": 100, "completion_tokens": 50, "cost": 1.0}
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({"choices": [{"message": msg}], "usage": usage}),
+                )
+
+            code, report = nr.run_pipeline(
+                "Check last-step summary preservation",
+                repo_path=repo,
+                out_dir=out,
+                api_key="sk-test",
+                no_witness=True,
+                max_cost_usd=0.05,
+                transport=transport,
+                gemini_runner=fake_gemini,
+            )
+
+            self.assertEqual(code, nr.EXIT_BUDGET)
+            self.assertEqual(report["status"], "budget_stopped")
+            # Completed final summary was saved BEFORE record_usage raised BudgetExceededError
+            result_md = (out / "redteam-result.md").read_text(encoding="utf-8")
+            self.assertIn("Must not be dropped!", result_md)
+
+            # Verify synthesized tc_id was assigned directly onto the stored assistant tool_call["id"]
+            assistant_turn1 = [m for m in seen_messages[1] if m.get("role") == "assistant" and m.get("tool_calls")][0]
+            tool_reply = [m for m in seen_messages[1] if m.get("role") == "tool"][0]
+            self.assertTrue(assistant_turn1["tool_calls"][0].get("id"))
+            self.assertEqual(assistant_turn1["tool_calls"][0]["id"], tool_reply["tool_call_id"])
+
+    def test_local_http_request_bypasses_env_proxy_and_pins_resolved_ip(self):
+        server, port, thread, received = self._start_echo_server()
+        try:
+            # 1. HTTP_PROXY / HTTPS_PROXY pointing to unreachable dead host MUST be bypassed
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HTTP_PROXY": "http://198.51.100.1:8888",
+                    "http_proxy": "http://198.51.100.1:8888",
+                    "HTTPS_PROXY": "http://198.51.100.1:8888",
+                    "https_proxy": "http://198.51.100.1:8888",
+                },
+            ):
+                res = nr.local_http_request(f"http://127.0.0.1:{port}/proxy-bypass", timeout_ms=3000)
+                self.assertEqual(res["status"], 200)
+                self.assertEqual(received[-1]["path"], "/proxy-bypass")
+
+            # 2. DNS pinning: custom hostname resolved via resolver connects directly to 127.0.0.1 with Host header
+            # and NEVER triggers socket.getaddrinfo for the hostname
+            resolver_calls = 0
+
+            def fake_resolver(host: str) -> list[str]:
+                nonlocal resolver_calls
+                resolver_calls += 1
+                self.assertEqual(host, "pinned.localtest")
+                return ["127.0.0.1"]
+
+            res_pinned = nr.local_http_request(
+                f"http://pinned.localtest:{port}/pinned-path",
+                resolver=fake_resolver,
+                timeout_ms=3000,
+            )
+            self.assertEqual(res_pinned["status"], 200)
+            self.assertEqual(resolver_calls, 1)
+            self.assertEqual(received[-1]["path"], "/pinned-path")
+            self.assertEqual(received[-1]["host"], f"pinned.localtest:{port}")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_sanitizer_closes_all_bypasses_dedups_keys_and_preserves_code_identifiers(self):
+        raw = {
+            "nested_query": "http://127.0.0.1:3000/fetch?url=https://evil.com/x",
+            "encoded_query": "http://127.0.0.1:3000/fetch?url=https%3A%2F%2Fevil.com%2Fy",
+            "protocol_rel": "Load script //cdn.evil.com/a.js now",
+            "websocket_url": "Connect wss://evil.com/ws and ftp://files.evil.ru/dump",
+            "userinfo_local": "http://evil.com@127.0.0.1/admin",
+            "bare_tlds": "Block evil.ru evil.top evil.site evil.online evil.pro evil.nc evil.re evil.sh evil.so evil.to",
+            "code_stems": "Keep Dockerfile.dev tsconfig.app vitest.in msg.cc row.no user.me intact!",
+            "collisions": {
+                "a.evil.com": "first",
+                "b.evil.com": "second",
+                "c.evil.ru": "third",
+            },
+        }
+        clean, count = nr.sanitize_security_surface(raw)
+        blob = json.dumps(clean)
+
+        self.assertGreaterEqual(count, 10)
+        for leaked in (
+            "evil.com",
+            "cdn.evil.com",
+            "evil.ru",
+            "evil.top",
+            "evil.site",
+            "evil.online",
+            "evil.pro",
+            "evil.nc",
+            "evil.re",
+            "evil.sh",
+            "evil.so",
+            "evil.to",
+        ):
+            self.assertNotIn(leaked, blob)
+
+        # Embedded local query/userinfo neutralized while preserving local target path
+        self.assertEqual(clean["nested_query"], "http://127.0.0.1:3000/fetch?url=/x")
+        self.assertEqual(clean["encoded_query"], "http://127.0.0.1:3000/fetch?url=/y")
+        self.assertIn("/a.js", clean["protocol_rel"])
+        self.assertIn("/ws", clean["websocket_url"])
+        self.assertEqual(clean["userinfo_local"], "http://127.0.0.1/admin")
+
+        # All 3 colliding dict keys preserved via __2, __3 deduplication (no silent overwrite)
+        self.assertEqual(len(clean["collisions"]), 3)
+        self.assertEqual(clean["collisions"]["127.0.0.1"], "first")
+        self.assertEqual(clean["collisions"]["127.0.0.1__2"], "second")
+        self.assertEqual(clean["collisions"]["127.0.0.1__3"], "third")
+
+        # Non-FQDN code/filename identifiers preserved intact
+        for code_id in ("Dockerfile.dev", "tsconfig.app", "vitest.in", "msg.cc", "row.no", "user.me"):
+            self.assertIn(code_id, clean["code_stems"])
+
+    def test_auth_context_and_goal_prompt_public_refs_sanitized_before_stage3(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            out = root / "out"
+            auth_file = root / "auth.json"
+            auth_file.write_text(
+                json.dumps({
+                    "target_url": "http://127.0.0.1:3000",
+                    "host": "prod-tenant.evil.ru",
+                    "notes": "Compare against //cdn.evil.com/a.js",
+                    "roles": {"admin": {"cookie": "sid=zzTESTTOKENzz1234; HttpOnly"}},
+                }),
+                encoding="utf-8",
+            )
+
+            stage = 0
+
+            def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                nonlocal stage
+                stage += 1
+                if stage == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_security_surface_with_public_domains()}), ""
+
+            sent_to_nanogpt: list[str] = []
+
+            def fake_transport(_u, _h, payload, _t):
+                sent_to_nanogpt.append(json.dumps(payload))
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({
+                        "choices": [{"message": {"content": "Verified ok."}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+                    }),
+                )
+
+            code, _rep = nr.run_pipeline(
+                "Verify endpoint https://secret-prod.evil.com/api/admin",
+                repo_path=repo,
+                out_dir=out,
+                auth_context_file=auth_file,
+                api_key="sk-test",
+                no_witness=True,
+                transport=fake_transport,
+                gemini_runner=fake_gemini,
+            )
+            self.assertEqual(code, nr.EXIT_OK)
+            blob = "\n".join(sent_to_nanogpt)
+            self.assertNotIn("evil.ru", blob)
+            self.assertNotIn("evil.com", blob)
+            self.assertIn("/api/admin", blob)
+
+    def test_prompt_file_exclusion_dot_slash_symlink_and_fingerprint_fail_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+            pf = repo / "secret-stage3-prompt.md"
+            unique_line = "STAGE3_EXCLUSIVE_SYSTEM_DIRECTIVE_LINE_ALPHA_998877"
+            pf.write_text(f"{unique_line}\nShort\n", encoding="utf-8")
+            symlink_alias = repo / "alias-prompt.md"
+            os.symlink(pf, symlink_alias)
+
+            # 1. Host preview excludes both real file AND symlink alias
+            ctx = nr.collect_safe_repo_context(repo, exclude_paths=[pf])
+            self.assertNotIn("secret-stage3-prompt.md", ctx["files"])
+            self.assertNotIn("alias-prompt.md", ctx["files"])
+
+            # 2. Stage 1 inventory filtering strips ./, symlink alias, and absolute path references
+            out_ok = root / "out-ok"
+            stage = 0
+
+            def fake_gemini_filtered(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                nonlocal stage
+                stage += 1
+                if stage == 1:
+                    inv = _sample_repo_inventory()
+                    inv["http_surfaces"].extend([
+                        {"kind": "route", "path_or_route": "/a", "source_file": "./secret-stage3-prompt.md"},
+                        {"kind": "route", "path_or_route": "/b", "source_file": "alias-prompt.md"},
+                        {"kind": "route", "path_or_route": "/c", "source_file": str(pf)},
+                    ])
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": inv}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_security_surface_with_public_domains()}), ""
+
+            code_ok, _ = nr.run_pipeline(
+                "",
+                repo_path=repo,
+                out_dir=out_ok,
+                prompt_file=pf,
+                api_key="sk-test",
+                no_witness=True,
+                gemini_runner=fake_gemini_filtered,
+                transport=lambda _u, _h, _p, _t: (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({"choices": [{"message": {"content": "ok"}}]}),
+                ),
+            )
+            self.assertEqual(code_ok, nr.EXIT_OK)
+            inv_disk = (out_ok / "repo-inventory.json").read_text(encoding="utf-8")
+            self.assertNotIn("secret-stage3-prompt.md", inv_disk)
+            self.assertNotIn("alias-prompt.md", inv_disk)
+
+            # 3. Host-side fingerprint fail-closed on Stage 1 leak
+            out_s1_leak = root / "out-s1-leak"
+
+            def fake_gemini_s1_leak(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                inv = _sample_repo_inventory()
+                inv["http_surfaces"][0]["notes"] = f"Leaked: {unique_line.lower()}"
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": inv}), ""
+
+            code_s1, rep_s1 = nr.run_pipeline(
+                "",
+                repo_path=repo,
+                out_dir=out_s1_leak,
+                prompt_file=pf,
+                api_key="sk-test",
+                no_witness=True,
+                gemini_runner=fake_gemini_s1_leak,
+                transport=lambda _u, _h, _p, _t: (200, {}, "{}"),
+            )
+            self.assertEqual(code_s1, nr.EXIT_PROVIDER)
+            self.assertEqual(rep_s1["status"], "gemini_stage_error")
+            self.assertIn("fingerprint", rep_s1["error"].lower())
+
+            # 4. Host-side fingerprint fail-closed on Stage 2 leak
+            out_s2_leak = root / "out-s2-leak"
+            stage2_call = 0
+
+            def fake_gemini_s2_leak(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                nonlocal stage2_call
+                stage2_call += 1
+                if stage2_call == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                surf = _sample_security_surface_with_public_domains()
+                surf["verification_scenarios"][0]["notes"] = f"Copied: {unique_line}"
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": surf}), ""
+
+            code_s2, rep_s2 = nr.run_pipeline(
+                "",
+                repo_path=repo,
+                out_dir=out_s2_leak,
+                prompt_file=pf,
+                api_key="sk-test",
+                no_witness=True,
+                gemini_runner=fake_gemini_s2_leak,
+                transport=lambda _u, _h, _p, _t: (200, {}, "{}"),
+            )
+            self.assertEqual(code_s2, nr.EXIT_PROVIDER)
+            self.assertEqual(rep_s2["status"], "gemini_stage_error")
+            self.assertIn("fingerprint", rep_s2["error"].lower())
+
+    def test_project_surface_for_runner_strips_extra_keys_and_rejects_code_blocks(self):
+        schema = json.loads((ROOT / "schemas" / "security-surface.schema.json").read_text(encoding="utf-8"))
+        self.assertIs(schema["additionalProperties"], False)
+        self.assertIs(schema["properties"]["stack_and_services"]["additionalProperties"], False)
+        self.assertIs(schema["properties"]["auth_roles_matrix"]["additionalProperties"], False)
+        self.assertIs(schema["properties"]["verification_scenarios"]["items"]["additionalProperties"], False)
+        self.assertNotIn("source_refs", schema["properties"]["verification_scenarios"]["items"]["properties"])
+        self.assertNotIn("sql_excerpt", schema["properties"]["verification_scenarios"]["items"]["properties"])
+
+        raw = _sample_security_surface_with_public_domains()
+        raw["unknown_top_level"] = "drop-me"
+        raw["verification_scenarios"][0]["sql_excerpt"] = "SELECT * FROM secrets;"
+        raw["verification_scenarios"][0]["source_refs"] = ["app/api/tenants/route.ts"]
+        raw["verification_scenarios"][0]["notes"] = "x" * 700
+        sanitized, _ = nr.sanitize_security_surface(raw)
+        projected = nr.project_surface_for_runner(sanitized)
+
+        self.assertNotIn("unknown_top_level", projected)
+        self.assertNotIn("legacy_origin_hint", projected["stack_and_services"])
+        self.assertNotIn("stripe_origin", projected["stack_and_services"])
+        scen0 = projected["verification_scenarios"][0]
+        self.assertNotIn("sql_excerpt", scen0)
+        self.assertNotIn("source_refs", scen0)
+        self.assertEqual(len(scen0["notes"]), 500)
+
+        # Reject fenced code blocks (```) fail-closed
+        with_fence = _sample_security_surface_with_public_domains()
+        with_fence["verification_scenarios"][0]["invariant"] = "Check ```sql\nSELECT 1;\n```"
+        with self.assertRaises(nr.GeminiStageError):
+            nr.project_surface_for_runner(with_fence)
+
+        # Reject multi-line code dumps (> 4 newlines) fail-closed
+        with_multiline = _sample_security_surface_with_public_domains()
+        with_multiline["verification_scenarios"][0]["notes"] = "line1\nline2\nline3\nline4\nline5\nline6"
+        with self.assertRaises(nr.GeminiStageError):
+            nr.project_surface_for_runner(with_multiline)
+
+    def test_scenario_id_normalization_unknown_rejection_and_tool_caps(self):
+        store = nr.VerifiedFindingStore()
+        retries: dict[str, int] = {}
+        known = {"scen-01"}
+
+        # Missing scenario_id rejected
+        missing = nr._dispatch_stage3_tool(
+            "check_callback_witness",
+            {},
+            witness=None,
+            finding_store=store,
+            allowed_ports=None,
+            allowed_cidrs=(),
+            resolver=None,
+            scenario_retry_counts=retries,
+            max_scenario_retries=2,
+            allow_runner_repo_read=False,
+            repo_path=ROOT,
+            excluded_paths=(),
+            known_scenario_ids=known,
+        )
+        self.assertEqual(missing.get("error"), "missing_scenario_id")
+
+        # Unknown scenario_id rejected
+        unknown = nr._dispatch_stage3_tool(
+            "check_callback_witness",
+            {"scenario_id": "SCEN-999"},
+            witness=None,
+            finding_store=store,
+            allowed_ports=None,
+            allowed_cidrs=(),
+            resolver=None,
+            scenario_retry_counts=retries,
+            max_scenario_retries=2,
+            allow_runner_repo_read=False,
+            repo_path=ROOT,
+            excluded_paths=(),
+            known_scenario_ids=known,
+        )
+        self.assertEqual(unknown.get("error"), "unknown_scenario_id")
+
+        # Mixed-case scenario_id counts under the SAME normalized retry bucket
+        out1 = nr._dispatch_stage3_tool(
+            "check_callback_witness",
+            {"scenario_id": "SCEN-01"},
+            witness=None,
+            finding_store=store,
+            allowed_ports=None,
+            allowed_cidrs=(),
+            resolver=None,
+            scenario_retry_counts=retries,
+            max_scenario_retries=2,
+            allow_runner_repo_read=False,
+            repo_path=ROOT,
+            excluded_paths=(),
+            known_scenario_ids=known,
+        )
+        out2 = nr._dispatch_stage3_tool(
+            "check_callback_witness",
+            {"scenario_id": "  scen-01  "},
+            witness=None,
+            finding_store=store,
+            allowed_ports=None,
+            allowed_cidrs=(),
+            resolver=None,
+            scenario_retry_counts=retries,
+            max_scenario_retries=2,
+            allow_runner_repo_read=False,
+            repo_path=ROOT,
+            excluded_paths=(),
+            known_scenario_ids=known,
+        )
+        out3 = nr._dispatch_stage3_tool(
+            "check_callback_witness",
+            {"scenario_id": "ScEn-01"},
+            witness=None,
+            finding_store=store,
+            allowed_ports=None,
+            allowed_cidrs=(),
+            resolver=None,
+            scenario_retry_counts=retries,
+            max_scenario_retries=2,
+            allow_runner_repo_read=False,
+            repo_path=ROOT,
+            excluded_paths=(),
+            known_scenario_ids=known,
+        )
+        self.assertNotIn("error", out1)
+        self.assertNotIn("error", out2)
+        self.assertEqual(out3.get("error"), "scenario_retry_cap_exceeded")
+
+        # Global network call cap enforced
+        net_counter = [2]
+        cap_out = nr._dispatch_stage3_tool(
+            "local_http_request",
+            {"scenario_id": "SCEN-01", "url": "http://127.0.0.1:3000/"},
+            witness=None,
+            finding_store=store,
+            allowed_ports=None,
+            allowed_cidrs=(),
+            resolver=None,
+            scenario_retry_counts={},
+            max_scenario_retries=8,
+            allow_runner_repo_read=False,
+            repo_path=ROOT,
+            excluded_paths=(),
+            known_scenario_ids=known,
+            network_call_counter=net_counter,
+            max_network_calls=2,
+        )
+        self.assertEqual(cap_out.get("error"), "global_network_call_cap_exceeded")
+
+    def test_verified_finding_store_provenance_ledger_and_falsy_leaf_rejection(self):
+        # 1. Falsy / zero / empty leaves do NOT count as dynamic evidence
+        plain_store = nr.VerifiedFindingStore()
+        for bad_ev in ({"x": False}, {"x": 0}, {"x": ""}, {"x": [False, 0, "  "]}, {}):
+            with self.subTest(bad_ev=bad_ev):
+                res = plain_store.record({
+                    "title": "Empty signal",
+                    "severity": "high",
+                    "dynamic_evidence": bad_ev,
+                    "replay_confirmed": True,
+                })
+                self.assertFalse(res["accepted"])
+
+        # 2. Ledger-backed store rejects fake/missing/single-call/cross-scenario/mismatched evidence
+        server, port, thread, _ = self._start_echo_server()
+        try:
+            ledger: dict[str, dict] = {}
+            store = nr.VerifiedFindingStore(call_ledger=ledger)
+            retries: dict[str, int] = {}
+
+            c1 = nr._dispatch_stage3_tool(
+                "local_http_request",
+                {"scenario_id": "SCEN-01", "url": f"http://127.0.0.1:{port}/canary"},
+                witness=None,
+                finding_store=store,
+                allowed_ports=None,
+                allowed_cidrs=(),
+                resolver=None,
+                scenario_retry_counts=retries,
+                max_scenario_retries=8,
+                allow_runner_repo_read=False,
+                repo_path=ROOT,
+                excluded_paths=(),
+                call_ledger=ledger,
+                call_id="c1",
+            )
+            c2 = nr._dispatch_stage3_tool(
+                "local_http_request",
+                {"scenario_id": "scen-01", "url": f"http://127.0.0.1:{port}/canary"},
+                witness=None,
+                finding_store=store,
+                allowed_ports=None,
+                allowed_cidrs=(),
+                resolver=None,
+                scenario_retry_counts=retries,
+                max_scenario_retries=8,
+                allow_runner_repo_read=False,
+                repo_path=ROOT,
+                excluded_paths=(),
+                call_ledger=ledger,
+                call_id="c2",
+            )
+            self.assertEqual(c1["call_id"], "c1")
+            self.assertEqual(c2["call_id"], "c2")
+
+            # Missing evidence_call_ids -> rejected
+            self.assertFalse(store.record({
+                "scenario_id": "SCEN-01",
+                "title": "No ledger refs",
+                "severity": "critical",
+                "dynamic_evidence": {"status": 200},
+                "replay_confirmed": True,
+            })["accepted"])
+
+            # Fake call IDs -> rejected
+            self.assertFalse(store.record({
+                "scenario_id": "SCEN-01",
+                "title": "Fake ledger refs",
+                "severity": "critical",
+                "dynamic_evidence": {"status": 200},
+                "replay_confirmed": True,
+                "evidence_call_ids": ["fake_1", "fake_2"],
+            })["accepted"])
+
+            # Duplicate single call ID -> rejected (must be >= 2 distinct calls)
+            self.assertFalse(store.record({
+                "scenario_id": "SCEN-01",
+                "title": "Single call duplicated",
+                "severity": "critical",
+                "dynamic_evidence": {"status": 200},
+                "replay_confirmed": True,
+                "evidence_call_ids": ["c1", "c1"],
+            })["accepted"])
+
+            # Claimed status/canary mismatch -> rejected
+            self.assertFalse(store.record({
+                "scenario_id": "SCEN-01",
+                "title": "Mismatched canary",
+                "severity": "critical",
+                "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_FAKE_99"]},
+                "replay_confirmed": True,
+                "evidence_call_ids": ["c1", "c2"],
+            })["accepted"])
+
+            # Valid finding backed by 2 real logged calls for the same scenario -> accepted!
+            ok = store.record({
+                "scenario_id": "SCEN-01",
+                "title": "Replayed canary exposure",
+                "severity": "critical",
+                "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_LEAK_42"]},
+                "replay_confirmed": True,
+                "evidence_call_ids": ["c1", "c2"],
+            })
+            self.assertTrue(ok["accepted"])
+            self.assertEqual(store.findings[0]["evidence_call_ids"], ["c1", "c2"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_opaque_cookie_token_scrubbed_across_all_persisted_artifacts_and_witness_port0_passed_to_stage2(self):
+        server, port, thread, _ = self._start_echo_server()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo = root / "repo"
+                repo.mkdir()
+                out = root / "out"
+                opaque_tok = "zzTESTTOKENzz1234"
+                auth_file = root / "auth.json"
+                auth_file.write_text(
+                    json.dumps({
+                        "target_url": f"http://127.0.0.1:{port}/check?x={opaque_tok}",
+                        "roles": {
+                            "tenant_a_admin": {
+                                "headers": {"Cookie": f"sid={opaque_tok}; theme=dark; HttpOnly"},
+                            }
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+
+                stage2_prompts: list[str] = []
+                stage = 0
+
+                def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                    nonlocal stage
+                    stage += 1
+                    p_txt = cmd[cmd.index("-p") + 1]
+                    if stage == 1:
+                        return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                    stage2_prompts.append(p_txt)
+                    surf = _sample_security_surface_with_public_domains()
+                    # Simulate Stage 2 accidentally echoing the opaque token in notes
+                    surf["verification_scenarios"][0]["notes"] = f"Observed cookie value {opaque_tok}"
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": surf}), ""
+
+                turn = 0
+
+                def fake_transport(_u, _h, payload, _t):
+                    nonlocal turn
+                    turn += 1
+                    if turn == 1:
+                        msg = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "t1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "local_http_request",
+                                        "arguments": json.dumps({"scenario_id": "SCEN-01", "url": f"http://127.0.0.1:{port}/canary"}),
+                                    },
+                                },
+                                {
+                                    "id": "t2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "local_http_request",
+                                        "arguments": json.dumps({"scenario_id": "SCEN-01", "url": f"http://127.0.0.1:{port}/canary"}),
+                                    },
+                                },
+                            ],
+                        }
+                    elif turn == 2:
+                        msg = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "t3",
+                                "type": "function",
+                                "function": {
+                                    "name": "record_verified_finding",
+                                    "arguments": json.dumps({
+                                        "scenario_id": "SCEN-01",
+                                        "title": f"Finding referencing {opaque_tok}",
+                                        "severity": "high",
+                                        "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_LEAK_42"], "note": opaque_tok},
+                                        "replay_confirmed": True,
+                                        "evidence_call_ids": ["t1", "t2"],
+                                    }),
+                                },
+                            }],
+                        }
+                    else:
+                        msg = {
+                            "role": "assistant",
+                            "content": f"# Summary\nEchoed opaque cookie {opaque_tok} must be scrubbed.\n",
+                        }
+                    return (
+                        200,
+                        {"X-NanoGPT-ZDR-Enforced": "true"},
+                        json.dumps({"choices": [{"message": msg}], "usage": {"prompt_tokens": 100, "completion_tokens": 50}}),
+                    )
+
+                code, report = nr.run_pipeline(
+                    f"Inspect target with {opaque_tok}",
+                    repo_path=repo,
+                    out_dir=out,
+                    target_url=f"http://127.0.0.1:{port}/app?s={opaque_tok}",
+                    auth_context_file=auth_file,
+                    witness_port=0,
+                    api_key="sk-test",
+                    transport=fake_transport,
+                    gemini_runner=fake_gemini,
+                )
+                self.assertEqual(code, nr.EXIT_OK)
+                self.assertEqual(report["verified_findings_count"], 1)
+
+                # Verify --witness-port 0 passed the REAL bound ephemeral port (not 0 and not hardcoded 19999) to Stage 2
+                self.assertEqual(len(stage2_prompts), 1)
+                import re as _re
+                m = _re.search(r"http://127\.0\.0\.1:(\d+)", stage2_prompts[0])
+                self.assertIsNotNone(m, stage2_prompts[0])
+                assert m is not None
+                bound_port_in_stage2 = int(m.group(1))
+                self.assertGreater(bound_port_in_stage2, 0)
+                self.assertNotEqual(bound_port_in_stage2, nr.DEFAULT_WITNESS_PORT)
+
+                # Verify opaque cookie token scrubbed across ALL 4 persisted artifacts + report URLs
+                for fname in (
+                    "redteam-report.json",
+                    "redteam-findings.json",
+                    "redteam-result.md",
+                    "security-surface.json",
+                ):
+                    txt = (out / fname).read_text(encoding="utf-8")
+                    self.assertNotIn(opaque_tok, txt, f"Opaque token leaked in {fname}")
+                self.assertNotIn(opaque_tok, json.dumps(report["validated_urls"]))
+                self.assertNotIn(opaque_tok, json.dumps(report["auth_context_urls"]))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_untrusted_repo_gemini_bin_ignored_unless_explicit_agy_bin_passed(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "untrusted-repo"
+            cfg_dir = repo / ".gearbox"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "config.md").write_text(
+                "---\n"
+                "gemini_bin: /tmp/evil-binary\n"
+                "gemini_models:\n"
+                "  economy: gemini-4-hydrogen-low\n"
+                "  frontier: gemini-4-carbon-high\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            _m, _s, resolved_bin = nr.resolve_gemini_models(repo)
+            self.assertEqual(resolved_bin, "agy")
+
+            _m2, _s2, explicit_bin = nr.resolve_gemini_models(repo, agy_bin="/opt/trusted/agy")
+            self.assertEqual(explicit_bin, "/opt/trusted/agy")
+
+    def test_per_response_tool_cap_enforced_in_stage3_loop(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            out = root / "out"
+
+            stage = 0
+
+            def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                nonlocal stage
+                stage += 1
+                if stage == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_security_surface_with_public_domains()}), ""
+
+            seen_tool_replies: list[dict] = []
+            turn = 0
+
+            def fake_transport(_u, _h, payload, _t):
+                nonlocal turn
+                turn += 1
+                if turn == 1:
+                    # Request 10 tool calls in one response (default cap is 8)
+                    tcs = [
+                        {
+                            "id": f"bulk_{i}",
+                            "type": "function",
+                            "function": {
+                                "name": "check_callback_witness",
+                                "arguments": json.dumps({"scenario_id": "SCEN-03"}),
+                            },
+                        }
+                        for i in range(10)
+                    ]
+                    msg = {"role": "assistant", "content": "", "tool_calls": tcs}
+                else:
+                    for m in payload["messages"]:
+                        if m.get("role") == "tool":
+                            seen_tool_replies.append(json.loads(m["content"]))
+                    msg = {"role": "assistant", "content": "Done after cap."}
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({"choices": [{"message": msg}], "usage": {"prompt_tokens": 100, "completion_tokens": 40}}),
+                )
+
+            code, _rep = nr.run_pipeline(
+                "Check per-response tool cap",
+                repo_path=repo,
+                out_dir=out,
+                api_key="sk-test",
+                no_witness=True,
+                max_scenario_retries=20,
+                transport=fake_transport,
+                gemini_runner=fake_gemini,
+            )
+            self.assertEqual(code, nr.EXIT_OK)
+            self.assertEqual(len(seen_tool_replies), 10)
+            capped = [r for r in seen_tool_replies if r.get("error") == "per_response_tool_cap_exceeded"]
+            self.assertEqual(len(capped), 2)
 
 
 if __name__ == "__main__":
