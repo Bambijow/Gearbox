@@ -3094,6 +3094,14 @@ class Stage4DeepEscalationTests(unittest.TestCase):
                                         },
                                     },
                                     {
+                                        "id": "s3_closed_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "local_http_request",
+                                            "arguments": json.dumps({"scenario_id": "SCEN-CLOSED", "url": f"http://127.0.0.1:{port}/api/admin-closed"}),
+                                        },
+                                    },
+                                    {
                                         "id": "s3_lead_1",
                                         "type": "function",
                                         "function": {
@@ -3164,14 +3172,45 @@ class Stage4DeepEscalationTests(unittest.TestCase):
                                             }),
                                         },
                                     },
+                                    {
+                                        "id": "s4_corrob_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "local_http_request",
+                                            "arguments": json.dumps({
+                                                "scenario_id": "SCEN-CONFIRMED",
+                                                "url": f"http://127.0.0.1:{port}/api/tenants",
+                                            }),
+                                        },
+                                    },
                                 ],
                             }
                         elif s4_turn == 2:
-                            # Record new Stage 4 finding AND an intentional duplicate of Stage 3 finding to verify deduplication
+                            # 1. Stage 4 citing ONLY Stage 3 calls MUST be rejected
+                            # 2. Record new Stage 4 finding (2 Stage 4 calls)
+                            # 3. Record valid Stage 4 corroboration including a real Stage 4 call to verify deduplication
                             msg = {
                                 "role": "assistant",
                                 "content": "",
                                 "tool_calls": [
+                                    {
+                                        "id": "s4_rec_s3only_rejected",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "record_verified_finding",
+                                            "arguments": json.dumps({
+                                                "scenario_id": "SCEN-CONFIRMED",
+                                                "domain": "multi_tenant_isolation",
+                                                "title": "Invalid Stage 4 claim citing only Stage 3 calls",
+                                                "severity": "critical",
+                                                "invariant_broken": "Tenant B must not read Tenant A canary records",
+                                                "location_or_endpoint": "/api/tenants",
+                                                "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_STAGE3_LEAK_01"]},
+                                                "replay_confirmed": True,
+                                                "evidence_call_ids": ["s3_c1", "s3_c2"],
+                                            }),
+                                        },
+                                    },
                                     {
                                         "id": "s4_rec_new",
                                         "type": "function",
@@ -3205,7 +3244,7 @@ class Stage4DeepEscalationTests(unittest.TestCase):
                                                 "location_or_endpoint": "/api/tenants",
                                                 "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_STAGE3_LEAK_01"]},
                                                 "replay_confirmed": True,
-                                                "evidence_call_ids": ["s3_c1", "s3_c2"],
+                                                "evidence_call_ids": ["s3_c1", "s4_corrob_1"],
                                             }),
                                         },
                                     },
@@ -3257,6 +3296,7 @@ class Stage4DeepEscalationTests(unittest.TestCase):
                 self.assertEqual([f["scenario_id"] for f in handoff["confirmed_findings"]], ["SCEN-CONFIRMED"])
                 self.assertEqual([h["scenario_id"] for h in handoff["hard_closed_surfaces"]], ["SCEN-CLOSED"])
                 self.assertEqual(handoff["hard_closed_surfaces"][0]["observed_statuses"], [403])
+                self.assertEqual(handoff["hard_closed_surfaces"][0]["call_count"], 2)
                 self.assertEqual([l["scenario_id"] for l in handoff["escalation_leads"]], ["SCEN-LEAD-PDF"])
                 lead0 = handoff["escalation_leads"][0]
                 self.assertEqual(lead0["priority"], "high")
@@ -3282,6 +3322,17 @@ class Stage4DeepEscalationTests(unittest.TestCase):
                     # messages[2] carries sanitized stage3-handoff.json
                     self.assertIn("SCEN-LEAD-PDF", pay["messages"][2]["content"])
                     self.assertIn("escalation_leads", pay["messages"][2]["content"])
+
+                # Verify Stage 4 citing only Stage 3 call IDs was rejected, while valid Stage 4 corroboration succeeded
+                s4_turn3_tool_replies = {
+                    m.get("tool_call_id"): json.loads(m["content"])
+                    for m in s4_calls[2][1]["messages"]
+                    if m.get("role") == "tool"
+                }
+                self.assertIs(s4_turn3_tool_replies["s4_rec_s3only_rejected"]["accepted"], False)
+                self.assertIn("Stage 4", s4_turn3_tool_replies["s4_rec_s3only_rejected"]["reason"])
+                self.assertIs(s4_turn3_tool_replies["s4_rec_new"]["accepted"], True)
+                self.assertIs(s4_turn3_tool_replies["s4_rec_dup"]["accepted"], True)
 
                 # Consolidated & deduplicated redteam-findings.json + redteam-report.md
                 findings_disk = json.loads((out / "redteam-findings.json").read_text(encoding="utf-8"))
@@ -3311,6 +3362,9 @@ class Stage4DeepEscalationTests(unittest.TestCase):
         # 1. Direct unit checks for strip_think_tags & strip_reasoning_from_assistant_message & NanoGptClient defense
         self.assertEqual(nr.strip_think_tags("<think>secret</think>\nCalling tool"), "Calling tool")
         self.assertEqual(nr.strip_think_tags("<THINK>multi\nline</THINK>ok<think>unclosed tail"), "ok")
+        self.assertEqual(nr.strip_think_tags("cot reasoning</think>final answer"), "final answer")
+        self.assertEqual(nr.strip_think_tags("<think>a<think>b</think>c</think>done"), "done")
+        self.assertEqual(nr.strip_think_tags("COT\nreasoning</THINK>\nFinal"), "Final")
 
         caller_msg = {
             "role": "assistant",
@@ -3699,6 +3753,7 @@ class Stage4DeepEscalationTests(unittest.TestCase):
                                 {"id": "e1", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
                                 {"id": "e2", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
                                 {"id": "e3", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CLOSED", "url": f"http://127.0.0.1:{port}/api/admin-closed"})}},
+                                {"id": "e3b", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CLOSED", "url": f"http://127.0.0.1:{port}/api/admin-closed"})}},
                             ],
                         }
                     elif s3_turn == 2:
@@ -3774,6 +3829,78 @@ class Stage4DeepEscalationTests(unittest.TestCase):
                 self.assertEqual(code2, nr.EXIT_OK, rep2)
                 self.assertEqual(rep2["stage4_status"], "skipped_budget_exhausted")
                 self.assertEqual(s4_called_2, 0)
+
+                # 3. Cost-only exhaustion after Stage 3 skips Stage 4 independently of step budget
+                out_cost_only = root / "out-cost-only"
+                s4_called_3 = 0
+
+                def transport_cost_only(_u, _h, payload, _t):
+                    nonlocal s4_called_3
+                    if payload["model"] == nr.STAGE4_MODEL:
+                        s4_called_3 += 1
+                    raise AssertionError("Neither Stage 3 nor Stage 4 should run when stage3_max_steps=0 and max_cost_usd=0.0")
+
+                code3, rep3 = nr.run_pipeline(
+                    "Cost-only exhaustion skips Stage 4",
+                    repo_path=repo,
+                    out_dir=out_cost_only,
+                    api_key="sk-cost-zero",
+                    no_witness=True,
+                    max_steps=5,
+                    stage3_max_steps=0,
+                    stage4_max_steps=3,
+                    max_cost_usd=0.0,
+                    transport=transport_cost_only,
+                    gemini_runner=fake_gemini,
+                )
+                self.assertEqual(code3, nr.EXIT_OK, rep3)
+                self.assertEqual(rep3["stage4_status"], "skipped_budget_exhausted")
+                self.assertEqual(rep3["budget"]["steps_used"], 0)
+                self.assertEqual(rep3["stage4_steps_budget"], 3)
+                self.assertEqual(s4_called_3, 0)
+
+                # 4. Exhausting global max_network_calls in Stage 3 skips Stage 4 without calling NanoGPT
+                out_netcap = root / "out-netcap"
+                s3_net_turn = 0
+                s4_called_4 = 0
+
+                def transport_netcap(_u, _h, payload, _t):
+                    nonlocal s3_net_turn, s4_called_4
+                    if payload["model"] == nr.STAGE4_MODEL:
+                        s4_called_4 += 1
+                        raise AssertionError("Stage 4 must not be called when max_network_calls is exhausted")
+                    s3_net_turn += 1
+                    if s3_net_turn == 1:
+                        msg = {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": "nc1", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CONFIRMED", "url": f"http://127.0.0.1:{port}/api/tenants"})}},
+                                {"id": "nc2", "type": "function", "function": {"name": "local_http_request", "arguments": json.dumps({"scenario_id": "SCEN-CLOSED", "url": f"http://127.0.0.1:{port}/api/admin-closed"})}},
+                            ],
+                        }
+                    else:
+                        msg = {"role": "assistant", "content": "Stage 3 hit network call cap."}
+                    return (
+                        200,
+                        {"X-NanoGPT-ZDR-Enforced": "true"},
+                        json.dumps({"choices": [{"message": msg}], "usage": {"prompt_tokens": 100, "completion_tokens": 40}}),
+                    )
+
+                code4, rep4 = nr.run_pipeline(
+                    "Network cap exhaustion skips Stage 4",
+                    repo_path=repo,
+                    out_dir=out_netcap,
+                    target_url=f"http://127.0.0.1:{port}",
+                    api_key="sk-netcap",
+                    no_witness=True,
+                    max_network_calls=2,
+                    transport=transport_netcap,
+                    gemini_runner=fake_gemini,
+                )
+                self.assertEqual(code4, nr.EXIT_OK, rep4)
+                self.assertEqual(rep4["stage4_status"], "skipped_network_cap_exhausted")
+                self.assertEqual(s4_called_4, 0)
         finally:
             server.shutdown()
             server.server_close()
@@ -4091,6 +4218,159 @@ class Stage4DeepEscalationTests(unittest.TestCase):
             self.assertEqual(len(s4_sys_prompts), 1)
             self.assertIn("CUSTOM_PROMPT_SENTINEL_STAGE4_1234567890", s4_sys_prompts[0])
             self.assertIn("Stage 4", s4_sys_prompts[0])
+
+    def test_stage4_provenance_hard_close_threshold_and_stage3_step_cap_without_stage4(self):
+        # 1. VerifiedFindingStore rejects Stage 4 record_verified_finding citing ONLY Stage 3 call IDs
+        ledger = {
+            "s3_1": {"call_id": "s3_1", "scenario_id": "scen-1", "stage": "stage3", "status": 200, "statuses": [200], "canaries_detected": ["CANARY_A"], "witness_hit_count": 0},
+            "s3_2": {"call_id": "s3_2", "scenario_id": "scen-1", "stage": "stage3", "status": 200, "statuses": [200], "canaries_detected": ["CANARY_A"], "witness_hit_count": 0},
+            "s4_1": {"call_id": "s4_1", "scenario_id": "scen-1", "stage": "stage4", "status": 200, "statuses": [200], "canaries_detected": ["CANARY_A"], "witness_hit_count": 0},
+        }
+        store = nr.VerifiedFindingStore(call_ledger=ledger)
+        rejected = store.record(
+            {
+                "scenario_id": "SCEN-1",
+                "title": "Stage 4 citing only Stage 3",
+                "severity": "high",
+                "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_A"]},
+                "replay_confirmed": True,
+                "evidence_call_ids": ["s3_1", "s3_2"],
+            },
+            stage="stage4",
+        )
+        self.assertIs(rejected["accepted"], False)
+        self.assertIn("Stage 4", rejected["reason"])
+        self.assertEqual(len(store.findings), 0)
+
+        accepted = store.record(
+            {
+                "scenario_id": "SCEN-1",
+                "title": "Stage 4 citing Stage 3 + Stage 4",
+                "severity": "high",
+                "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_A"]},
+                "replay_confirmed": True,
+                "evidence_call_ids": ["s3_1", "s4_1"],
+            },
+            stage="stage4",
+        )
+        self.assertIs(accepted["accepted"], True)
+        self.assertEqual(len(store.findings), 1)
+
+        # 2. Single 403 probe stays in escalation_leads (unverified_or_partial); 2 consistent 403 probes are hard-closed
+        surface = {
+            "stack_and_services": {"frameworks": ["node"], "expected_local_ports": [3000], "session_mechanism": "cookie"},
+            "auth_roles_matrix": {},
+            "verification_scenarios": [
+                {
+                    "id": "SCEN-ONE-403",
+                    "domain": "auth_rbac",
+                    "criticality": "medium",
+                    "method": "GET",
+                    "target_path": "/api/admin-one",
+                    "invariant": "Admin only",
+                    "expected_local_behavior": "403",
+                },
+                {
+                    "id": "SCEN-TWO-403",
+                    "domain": "auth_rbac",
+                    "criticality": "medium",
+                    "method": "GET",
+                    "target_path": "/api/admin-two",
+                    "invariant": "Admin only",
+                    "expected_local_behavior": "403",
+                },
+            ],
+        }
+        hc_ledger = {
+            "one_1": {"call_id": "one_1", "scenario_id": "scen-one-403", "stage": "stage3", "tool": "local_http_request", "status": 403, "statuses": [403], "latency_ms": 5.0, "body_excerpt": "Forbidden", "canaries_detected": [], "witness_hit_count": 0},
+            "two_1": {"call_id": "two_1", "scenario_id": "scen-two-403", "stage": "stage3", "tool": "local_http_request", "status": 403, "statuses": [403], "latency_ms": 5.0, "body_excerpt": "Forbidden", "canaries_detected": [], "witness_hit_count": 0},
+            "two_2": {"call_id": "two_2", "scenario_id": "scen-two-403", "stage": "stage3", "tool": "local_http_request", "status": 403, "statuses": [403], "latency_ms": 6.0, "body_excerpt": "Forbidden", "canaries_detected": [], "witness_hit_count": 0},
+        }
+        handoff = nr.build_stage3_handoff(surface, hc_ledger, nr.VerifiedFindingStore(), stage3_steps_used=2)
+        self.assertEqual([h["scenario_id"] for h in handoff["hard_closed_surfaces"]], ["SCEN-TWO-403"])
+        self.assertEqual(handoff["hard_closed_surfaces"][0]["call_count"], 2)
+        self.assertEqual([l["scenario_id"] for l in handoff["escalation_leads"]], ["SCEN-ONE-403"])
+        self.assertIn("unverified_or_partial", handoff["escalation_leads"][0]["trigger_reasons"])
+
+        # 3. stage4_escalation=False with stage3_max_steps=1 stops Stage 3 after 1 step cleanly
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            out_off = root / "out-off"
+
+            g_idx = 0
+
+            def fake_gemini(_cmd: list[str], _cwd: Path) -> tuple[int, str, str]:
+                nonlocal g_idx
+                g_idx += 1
+                if g_idx % 2 == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": self._funnel_surface()}), ""
+
+            s3_calls = 0
+
+            def transport_tool_loop(_u, _h, payload, _t):
+                nonlocal s3_calls
+                s3_calls += 1
+                msg = {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": f"tc_cap_{s3_calls}",
+                        "type": "function",
+                        "function": {
+                            "name": "check_callback_witness",
+                            "arguments": json.dumps({"scenario_id": "SCEN-LEAD-PDF"}),
+                        },
+                    }],
+                }
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({"choices": [{"message": msg}], "usage": {"prompt_tokens": 100, "completion_tokens": 30}}),
+                )
+
+            code_off, rep_off = nr.run_pipeline(
+                "Respect stage3_max_steps even when stage4_escalation is False",
+                repo_path=repo,
+                out_dir=out_off,
+                api_key="sk-s3cap-off",
+                no_witness=True,
+                max_steps=10,
+                stage3_max_steps=1,
+                stage4_escalation=False,
+                transport=transport_tool_loop,
+                gemini_runner=fake_gemini,
+            )
+            self.assertEqual(code_off, nr.EXIT_OK, rep_off)
+            self.assertEqual(rep_off["stage3_steps_used"], 1)
+            self.assertEqual(rep_off["stage4_status"], "disabled")
+            self.assertEqual(s3_calls, 1)
+            self.assertTrue((out_off / "stage3-handoff.json").is_file())
+
+            # 4. stage4_escalation=True with max_steps=1 & stage3_max_steps=1 exits Stage 3 cleanly,
+            # persists stage3-handoff.json, and reaches skipped_budget_exhausted cleanly
+            out_full = root / "out-full"
+            s3_calls = 0
+            code_full, rep_full = nr.run_pipeline(
+                "Stage 3 cap exits cleanly before global budget breach",
+                repo_path=repo,
+                out_dir=out_full,
+                api_key="sk-s3cap-full",
+                no_witness=True,
+                max_steps=1,
+                stage3_max_steps=1,
+                stage4_escalation=True,
+                transport=transport_tool_loop,
+                gemini_runner=fake_gemini,
+            )
+            self.assertEqual(code_full, nr.EXIT_OK, rep_full)
+            self.assertEqual(rep_full["stage3_steps_used"], 1)
+            self.assertEqual(rep_full["stage4_steps_used"], 0)
+            self.assertEqual(rep_full["stage4_status"], "skipped_budget_exhausted")
+            self.assertEqual(s3_calls, 1)
+            self.assertTrue((out_full / "stage3-handoff.json").is_file())
 
 
 if __name__ == "__main__":

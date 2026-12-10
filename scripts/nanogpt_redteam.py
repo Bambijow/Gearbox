@@ -1242,15 +1242,18 @@ class BudgetGuard:
 
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think\b[^>]*>.*\Z", re.IGNORECASE | re.DOTALL)
+_ORPHAN_CLOSE_THINK_RE = re.compile(r"\A.*</think>", re.IGNORECASE | re.DOTALL)
 _REASONING_MESSAGE_KEYS = ("reasoning_content", "reasoning", "thinking")
 
 
 def strip_think_tags(text: str) -> str:
-    """Strip all <think>...</think> blocks (and unclosed trailing <think>...) cleanly."""
+    """Strip all <think>...</think> blocks, unclosed trailing <think>..., and orphan </think> prefixes."""
     if not isinstance(text, str) or not text:
         return ""
     cleaned = _THINK_BLOCK_RE.sub("", text)
     cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
+    if "</think>" in cleaned.casefold():
+        cleaned = _ORPHAN_CLOSE_THINK_RE.sub("", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -3136,6 +3139,8 @@ class VerifiedFindingStore:
         self,
         finding: dict[str, Any],
         dynamic_evidence: Any,
+        *,
+        stage: str | None = None,
     ) -> tuple[list[str], str | None]:
         assert self._call_ledger is not None
         raw_sid = finding.get("scenario_id")
@@ -3168,6 +3173,12 @@ class VerifiedFindingStore:
                     f"{entry.get('scenario_id')!r}, not {norm_sid!r}"
                 )
             entries.append(entry)
+
+        if stage == "stage4" and not any(entry.get("stage") == "stage4" for entry in entries):
+            return [], (
+                "Finding rejected: Stage 4 findings or corroborations require at least one "
+                "Stage 4 ledger call ID in 'evidence_call_ids' (cannot cite only Stage 3 calls)"
+            )
 
         # Cross-check claimed dynamic_evidence against recorded ledger results
         if isinstance(dynamic_evidence, dict):
@@ -3254,9 +3265,17 @@ class VerifiedFindingStore:
                 "reason": "Finding rejected: replay verification (replay_confirmed=True / replayed=True) is required",
             }
 
+        effective_stage = str(stage or finding.get("discovered_by_stage") or self.current_stage or "stage3").strip().lower()
+        if effective_stage not in {"stage3", "stage4"}:
+            effective_stage = "stage3"
+
         verified_call_ids: list[str] = []
         if self._call_ledger is not None:
-            verified_call_ids, err_reason = self._validate_ledger_provenance(finding, dynamic_evidence)
+            verified_call_ids, err_reason = self._validate_ledger_provenance(
+                finding,
+                dynamic_evidence,
+                stage=effective_stage,
+            )
             if err_reason is not None:
                 self.rejected_count += 1
                 return {"accepted": False, "reason": err_reason}
@@ -3264,10 +3283,6 @@ class VerifiedFindingStore:
         severity = str(finding.get("severity") or "medium").strip().lower()
         if severity not in self.ALLOWED_SEVERITIES:
             severity = "medium"
-
-        effective_stage = str(stage or finding.get("discovered_by_stage") or self.current_stage or "stage3").strip().lower()
-        if effective_stage not in {"stage3", "stage4"}:
-            effective_stage = "stage3"
 
         finding_id = f"F-{len(self.findings) + 1:03d}"
         invariant_broken = str(finding.get("invariant_broken") or finding.get("invariant") or "").strip()
@@ -4030,7 +4045,7 @@ def build_stage3_handoff(
         latency_spread_ms = round(max(single_spread, parallel_spread_max), 2)
 
         all_strict_auth_reject = (
-            len(http_entries) >= 1
+            len(http_entries) >= 2
             and bool(observed_statuses)
             and set(observed_statuses).issubset({401, 403})
             and not parallel_divergence
@@ -4071,7 +4086,15 @@ def build_stage3_handoff(
             trigger_reasons.append("parallel_divergence")
         if is_rich:
             trigger_reasons.append("rich_parser_or_multistep")
-        if not trigger_reasons or len(entries) == 0:
+        if (
+            not trigger_reasons
+            or len(entries) == 0
+            or (
+                len(http_entries) == 1
+                and bool(observed_statuses)
+                and set(observed_statuses).issubset({401, 403})
+            )
+        ):
             if "unverified_or_partial" not in trigger_reasons:
                 trigger_reasons.append("unverified_or_partial")
 
@@ -5187,11 +5210,11 @@ def _run_gemini_3stage_pipeline(
             finding_store.current_stage = "stage3"
             first_turn = True
             while True:
-                budget.check_before_step()
-                if stage4_enabled and stage3_steps_used >= stage3_steps_budget:
+                if stage3_steps_used >= stage3_steps_budget:
                     if "runner" not in stages_completed:
                         stages_completed.append("runner")
                     break
+                budget.check_before_step()
                 ctx.assert_prefix_immutable()
                 messages = ctx.build_messages(extra_user_prompt=initial_goal_msg if first_turn else None)
                 resp = client.chat_completion(
@@ -5322,6 +5345,8 @@ def _run_gemini_3stage_pipeline(
                 or stage4_steps_budget <= 0
             ):
                 stage4_status = "skipped_budget_exhausted"
+            elif network_call_counter[0] >= max_network_calls:
+                stage4_status = "skipped_network_cap_exhausted"
             else:
                 in_stage4 = True
                 finding_store.current_stage = "stage4"
@@ -5987,6 +6012,8 @@ def self_test() -> int:
     # 4b. :thinking multi-turn reasoning scrubbing
     assert strip_think_tags("<think>secret</think>\nVisible") == "Visible"
     assert strip_think_tags("Before<THINK>unclosed secret") == "Before"
+    assert strip_think_tags("cot reasoning</think>final answer") == "final answer"
+    assert strip_think_tags("<think>a<think>b</think>c</think>done") == "done"
     scrubbed_msg = strip_reasoning_from_assistant_message({
         "role": "assistant",
         "content": "<think>internal</think>\nProceeding",
