@@ -22,11 +22,13 @@ import fnmatch
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
 import signal
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -111,15 +113,29 @@ _PURE_HEX_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
 _NUMERIC_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|\d+)$")
 
 # Sensitive path rules
-SENSITIVE_DIRS = {".git", ".ssh", ".gnupg", ".aws"}
+SENSITIVE_DIRS = {".git", ".ssh", ".gnupg", ".aws", ".kube", ".docker"}
 ALLOWED_ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
-SENSITIVE_EXACT_NAMES = {".netrc", ".npmrc", ".pypirc", "credentials.json"}
+SENSITIVE_EXACT_NAMES = {
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "credentials.json",
+    ".envrc",
+    ".git-credentials",
+    ".htpasswd",
+}
 SENSITIVE_NAME_GLOBS = (
+    "*.env",
     "*.pem",
     "*.key",
     "*.p12",
     "*.pfx",
     "*.jks",
+    "*.keystore",
+    "*.tfstate",
+    "*.tfstate.*",
+    "*.tfvars",
+    "*.tfvars.json",
     "id_rsa*",
     "id_ed25519*",
     "id_ecdsa*",
@@ -149,6 +165,8 @@ SKIP_WALK_DIRS = {
     ".ssh",
     ".gnupg",
     ".aws",
+    ".kube",
+    ".docker",
 }
 
 PRIORITY_MANIFEST_FILES = {
@@ -491,6 +509,56 @@ def validate_redirect_location(
     )
 
 
+def validate_base_url(base_url: str, *, allow_custom_base_url: bool = False) -> str:
+    """Validate the NanoGPT API base URL.
+
+    By default requires HTTPS, no userinfo, and hostname equal to nano-gpt.com or
+    a subdomain (*.nano-gpt.com). Setting allow_custom_base_url=True permits custom
+    HTTPS endpoints (and http:// strictly on loopback localhost/127.0.0.1/::1 for
+    local testing) while still rejecting userinfo and malformed URLs.
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url must be a non-empty URL")
+    candidate = base_url.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in candidate):
+        raise ValueError("base_url must not contain whitespace or control characters")
+
+    parsed = urllib.parse.urlparse(candidate)
+    scheme = parsed.scheme.lower()
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError("Credentials/userinfo in base_url are forbidden")
+
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError("base_url is missing hostname")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in base_url: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range in base_url: {port}")
+
+    is_local_test_host = host in {"localhost", "127.0.0.1", "::1"}
+    if scheme == "https":
+        pass
+    elif scheme == "http" and allow_custom_base_url and is_local_test_host:
+        pass
+    else:
+        raise ValueError(
+            f"Disallowed base_url scheme {parsed.scheme!r}; https is required"
+        )
+
+    if not allow_custom_base_url:
+        if host != "nano-gpt.com" and not host.endswith(".nano-gpt.com"):
+            raise ValueError(
+                f"Disallowed base_url host {host!r}; must be nano-gpt.com or *.nano-gpt.com "
+                "(pass --allow-custom-base-url to override)"
+            )
+
+    return candidate.rstrip("/")
+
+
 # ---------------------------------------------------------------------------
 # C. Sensitive-File & Secret Context Guard
 # ---------------------------------------------------------------------------
@@ -586,14 +654,21 @@ def collect_safe_repo_context(
 
                 if full_path.is_symlink():
                     try:
-                        resolved_target = full_path.resolve()
-                        resolved_target.relative_to(root)
+                        resolved_target = full_path.resolve(strict=True)
+                        resolved_rel = resolved_target.relative_to(root)
                     except (OSError, ValueError):
                         excluded_sensitive_count += 1
                         continue
-                    if is_sensitive_path(resolved_target):
+                    if is_sensitive_path(resolved_target) or is_sensitive_path(resolved_rel):
                         excluded_sensitive_count += 1
                         continue
+
+                try:
+                    st = full_path.stat()
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
 
                 all_basenames.add(fname)
                 if len(listed_files) < max_files:
@@ -619,15 +694,19 @@ def collect_safe_repo_context(
         if remaining <= 0:
             truncated = True
             break
+        max_file_bytes = min(remaining, 8_192)
         try:
-            raw = full_path.read_bytes()
+            st = full_path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            with full_path.open("rb") as fh:
+                raw = fh.read(max_file_bytes + 1)
         except OSError:
             continue
         if b"\x00" in raw[:4096]:
             continue
-        per_file_cap = min(remaining, 8_192)
-        if len(raw) > per_file_cap:
-            raw = raw[:per_file_cap]
+        if len(raw) > max_file_bytes:
+            raw = raw[:max_file_bytes]
             truncated = True
         text = raw.decode("utf-8", errors="replace")
         safe_text = redact.redact_text(text)
@@ -813,6 +892,21 @@ def _pricing_for_model(model: str) -> dict[str, float]:
     return {"prompt": 0.33, "completion": 1.32, "cached_prompt": 0.011}
 
 
+def _coerce_nonneg_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return 0
+        return max(0, int(value))
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 class BudgetGuard:
     """Tracks token usage, step counts, and estimated USD cost with hard circuit-breakers."""
 
@@ -822,11 +916,17 @@ class BudgetGuard:
         max_cost_usd: float = DEFAULT_MAX_COST_USD,
         max_steps: int = DEFAULT_MAX_STEPS,
     ) -> None:
-        if max_cost_usd < 0:
-            raise ValueError("max_cost_usd must be >= 0")
-        if max_steps < 0:
+        if isinstance(max_cost_usd, bool):
+            raise ValueError("max_cost_usd must be a finite number >= 0")
+        try:
+            cost_val = float(max_cost_usd)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("max_cost_usd must be a finite number >= 0") from exc
+        if not math.isfinite(cost_val) or cost_val < 0:
+            raise ValueError("max_cost_usd must be a finite number >= 0")
+        if isinstance(max_steps, bool) or int(max_steps) < 0:
             raise ValueError("max_steps must be >= 0")
-        self.max_cost_usd = float(max_cost_usd)
+        self.max_cost_usd = cost_val
         self.max_steps = int(max_steps)
         self.steps_used: int = 0
         self.prompt_tokens: int = 0
@@ -857,20 +957,25 @@ class BudgetGuard:
         usage = usage_dict if isinstance(usage_dict, dict) else {}
         self.steps_used += 1
 
-        prompt_tok = max(0, int(usage.get("prompt_tokens") or 0))
-        completion_tok = max(0, int(usage.get("completion_tokens") or 0))
+        prompt_tok = _coerce_nonneg_int(usage.get("prompt_tokens"))
+        completion_tok = _coerce_nonneg_int(usage.get("completion_tokens"))
         details = usage.get("prompt_tokens_details")
         cached_raw = usage.get("cached_tokens")
         if cached_raw is None and isinstance(details, dict):
             cached_raw = details.get("cached_tokens")
         if cached_raw is None:
             cached_raw = usage.get("cache_read_input_tokens")
-        cached_tok = max(0, min(prompt_tok, int(cached_raw or 0)))
+        cached_tok = min(prompt_tok, _coerce_nonneg_int(cached_raw))
 
         reported_cost = usage.get("cost")
         if reported_cost is None:
             reported_cost = usage.get("total_cost")
-        if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool) and reported_cost >= 0:
+        if (
+            isinstance(reported_cost, (int, float))
+            and not isinstance(reported_cost, bool)
+            and math.isfinite(reported_cost)
+            and reported_cost >= 0
+        ):
             step_cost = float(reported_cost)
         else:
             rates = _pricing_for_model(model)
@@ -965,6 +1070,8 @@ class NanoGptClient:
         *,
         base_url: str = DEFAULT_BASE_URL,
         zdr_required: bool = True,
+        require_zdr_header: bool = False,
+        allow_custom_base_url: bool = False,
         send_zdr_body: bool = True,
         timeout: float = DEFAULT_TIMEOUT_SECONDS,
         transport: TransportFn | None = None,
@@ -972,11 +1079,24 @@ class NanoGptClient:
         if not api_key or not api_key.strip():
             raise NanoGptTransportError("Missing NanoGPT API key (set NANOGPT_API_KEY)")
         self._api_key = api_key.strip()
-        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        self.base_url = validate_base_url(
+            base_url or DEFAULT_BASE_URL,
+            allow_custom_base_url=allow_custom_base_url,
+        )
         self.zdr_required = bool(zdr_required)
+        self.require_zdr_header = bool(require_zdr_header)
+        self.allow_custom_base_url = bool(allow_custom_base_url)
         self.send_zdr_body = bool(send_zdr_body)
-        self.timeout = float(timeout)
+        timeout_val = float(timeout)
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise ValueError("timeout must be a finite positive number")
+        self.timeout = timeout_val
         self._transport: TransportFn = transport or _default_http_transport
+        self._zdr_header_checks: list[bool] = []
+
+    @property
+    def zdr_header_confirmed(self) -> bool:
+        return bool(self._zdr_header_checks) and all(self._zdr_header_checks)
 
     def _sanitize_error(self, text: str) -> str:
         cleaned = text.replace(self._api_key, redact.REPLACEMENT)
@@ -984,6 +1104,7 @@ class NanoGptClient:
 
     @staticmethod
     def _contains_zdr_failure(
+        status: int,
         resp_headers: dict[str, str],
         parsed_body: Any,
         raw_body: str,
@@ -1001,13 +1122,15 @@ class NanoGptClient:
                         return f"NanoGPT error.{field} reported zdr_provider_required"
             elif isinstance(err, str) and "zdr_provider_required" in err.lower():
                 return "NanoGPT error reported zdr_provider_required"
-            for field in ("code", "type", "message"):
-                val = str(parsed_body.get(field) or "")
-                if "zdr_provider_required" in val.lower():
-                    return f"NanoGPT {field} reported zdr_provider_required"
 
-        if "zdr_provider_required" in raw_body.lower():
-            return "NanoGPT response body reported zdr_provider_required"
+            if status >= 400:
+                for field in ("code", "type", "message"):
+                    val = str(parsed_body.get(field) or "")
+                    if "zdr_provider_required" in val.lower():
+                        return f"NanoGPT {field} reported zdr_provider_required"
+
+        if status >= 400 and "zdr_provider_required" in raw_body.lower():
+            return "NanoGPT error response body reported zdr_provider_required"
         return None
 
     def chat_completion(
@@ -1046,6 +1169,10 @@ class NanoGptClient:
         except Exception as exc:
             raise NanoGptTransportError(self._sanitize_error(f"Unexpected transport error: {exc}")) from None
 
+        lower_headers = {k.lower(): str(v).strip().lower() for k, v in resp_headers.items()}
+        header_confirmed = lower_headers.get("x-nanogpt-zdr-enforced") == "true"
+        self._zdr_header_checks.append(header_confirmed)
+
         parsed_body: Any = None
         if raw_body.strip():
             try:
@@ -1054,7 +1181,7 @@ class NanoGptClient:
                 parsed_body = None
 
         if self.zdr_required:
-            zdr_reason = self._contains_zdr_failure(resp_headers, parsed_body, raw_body)
+            zdr_reason = self._contains_zdr_failure(status, resp_headers, parsed_body, raw_body)
             if zdr_reason is not None:
                 raise ZdrRequiredError(
                     self._sanitize_error(f"ZDR fail-closed ({zdr_reason}); refusing fallback")
@@ -1066,6 +1193,11 @@ class NanoGptClient:
                 detail = str(parsed_body["error"].get("message") or detail)
             raise NanoGptTransportError(
                 self._sanitize_error(f"NanoGPT HTTP {status}: {detail}")
+            )
+
+        if self.zdr_required and self.require_zdr_header and not header_confirmed:
+            raise ZdrRequiredError(
+                "ZDR fail-closed (--require-zdr-header set, but response lacked X-NanoGPT-ZDR-Enforced: true)"
             )
 
         if not isinstance(parsed_body, dict):
@@ -1183,12 +1315,26 @@ class ScratchWorkspace:
 # H. 2-Stage Pipeline Runner
 # ---------------------------------------------------------------------------
 
-def _extract_choice_text(response: dict[str, Any]) -> tuple[str, str]:
-    choice = response["choices"][0]
-    message = choice.get("message") or {}
-    content = str(message.get("content") or "")
-    reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "")
-    return redact.redact_text(content), redact.redact_text(reasoning)
+def _extract_choice_text(response: Any) -> tuple[str, str]:
+    if not isinstance(response, dict):
+        raise NanoGptTransportError("NanoGPT response payload must be a JSON object")
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise NanoGptTransportError("NanoGPT response missing non-empty 'choices' list")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise NanoGptTransportError("NanoGPT response choices[0] must be a JSON object")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise NanoGptTransportError("NanoGPT response choices[0].message must be a JSON object")
+    raw_content = message.get("content")
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        raise NanoGptTransportError("NanoGPT response choices[0].message.content must be a non-empty string")
+    raw_reasoning = message.get("reasoning_content")
+    if not isinstance(raw_reasoning, str):
+        alt_reasoning = message.get("reasoning")
+        raw_reasoning = alt_reasoning if isinstance(alt_reasoning, str) else ""
+    return redact.redact_text(raw_content), redact.redact_text(raw_reasoning)
 
 
 def _default_run_id() -> str:
@@ -1208,18 +1354,27 @@ def run_pipeline(
     planner_model: str = PLANNER_MODEL,
     implementer_model: str = IMPLEMENTER_MODEL,
     base_url: str = DEFAULT_BASE_URL,
+    allow_custom_base_url: bool = False,
     api_key: str | None = None,
     max_cost_usd: float = DEFAULT_MAX_COST_USD,
     max_steps: int = DEFAULT_MAX_STEPS,
     max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
     zdr_required: bool = True,
+    require_zdr_header: bool = False,
     dry_run: bool = False,
     transport: TransportFn | None = None,
     resolver: Callable[[str], list[str]] | None = None,
     scratch_base_dir: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Execute the 2-stage NanoGPT pipeline with full confinement, prefix caching, and budget guards."""
-    # 1. Validate all target URLs BEFORE any LLM call
+    # 0. Validate API base_url upfront
+    validated_base_url = validate_base_url(
+        base_url or DEFAULT_BASE_URL,
+        allow_custom_base_url=allow_custom_base_url,
+    )
+    safe_base_url = redact.redact_text(validated_base_url)
+
+    # 1. Validate all target URLs BEFORE any LLM call (and redact before prompt/report emission)
     validated_urls: list[str] = []
     if target_url:
         assert_allowed_target_url(
@@ -1228,16 +1383,17 @@ def run_pipeline(
             allowed_cidrs=allowed_cidrs,
             resolver=resolver,
         )
-        validated_urls.append(target_url)
+        validated_urls.append(redact.redact_text(target_url))
     for extra_url in extra_allowed_urls:
         if extra_url and extra_url.strip():
+            stripped_extra = extra_url.strip()
             assert_allowed_target_url(
-                extra_url.strip(),
+                stripped_extra,
                 allowed_ports=allowed_ports,
                 allowed_cidrs=allowed_cidrs,
                 resolver=resolver,
             )
-            validated_urls.append(extra_url.strip())
+            validated_urls.append(redact.redact_text(stripped_extra))
 
     run_id = _default_run_id()
     out_dir = Path(out_dir).resolve()
@@ -1269,7 +1425,9 @@ def run_pipeline(
                 "status": "dry_run",
                 "partial": False,
                 "zdr_required": zdr_required,
-                "base_url": base_url,
+                "require_zdr_header": require_zdr_header,
+                "zdr_header_confirmed": False,
+                "base_url": safe_base_url,
                 "models": {
                     "planner": planner_model,
                     "implementer": implementer_model,
@@ -1291,8 +1449,10 @@ def run_pipeline(
         resolved_key = api_key if api_key is not None else os.environ.get("NANOGPT_API_KEY", "")
         client = NanoGptClient(
             resolved_key,
-            base_url=base_url,
+            base_url=validated_base_url,
             zdr_required=zdr_required,
+            require_zdr_header=require_zdr_header,
+            allow_custom_base_url=allow_custom_base_url,
             transport=transport,
         )
 
@@ -1350,27 +1510,43 @@ def run_pipeline(
             stages_completed.append("implementer")
             budget.record_usage(implementer_model, resp2.get("usage"))
 
-        except BudgetExceededError as exc:
-            # Always write atomic partial artifacts before returning EXIT_BUDGET (4)
+        except (BudgetExceededError, ZdrRequiredError, NanoGptTransportError) as exc:
+            # Always write atomic partial artifacts before returning EXIT_BUDGET (4) or EXIT_PROVIDER (7)
+            if isinstance(exc, BudgetExceededError):
+                exit_code = EXIT_BUDGET
+                status_label = "budget_stopped"
+                reason_label = "circuit-breaker"
+            elif isinstance(exc, ZdrRequiredError):
+                exit_code = EXIT_PROVIDER
+                status_label = "zdr_blocked"
+                reason_label = "ZDR fail-closed guard"
+            else:
+                exit_code = EXIT_PROVIDER
+                status_label = "provider_error"
+                reason_label = "provider error"
+
+            redacted_error = client._sanitize_error(str(exc))
             partial_plan = (
                 plan_text
                 if plan_text
-                else f"# Partial Redteam Plan\n\nStopped by circuit-breaker before Stage 1 completed: {exc}\n"
+                else f"# Partial Redteam Plan\n\nStopped by {reason_label} before Stage 1 completed: {redacted_error}\n"
             )
             partial_result = (
                 result_text
                 if result_text
-                else f"# Partial Redteam Result\n\nStopped by circuit-breaker before Stage 2 completed: {exc}\n"
+                else f"# Partial Redteam Result\n\nStopped by {reason_label} before Stage 2 completed: {redacted_error}\n"
             )
             atomic_write_text(plan_path, redact.redact_text(partial_plan))
             atomic_write_text(result_path, redact.redact_text(partial_result))
             report = {
                 "run_id": run_id,
-                "status": "budget_stopped",
+                "status": status_label,
                 "partial": True,
-                "error": redact.redact_text(str(exc)),
+                "error": redacted_error,
                 "zdr_required": zdr_required,
-                "base_url": base_url,
+                "require_zdr_header": require_zdr_header,
+                "zdr_header_confirmed": client.zdr_header_confirmed,
+                "base_url": safe_base_url,
                 "models": {
                     "planner": planner_model,
                     "implementer": implementer_model,
@@ -1388,7 +1564,7 @@ def run_pipeline(
                 },
             }
             atomic_write_json(report_path, report)
-            return EXIT_BUDGET, report
+            return exit_code, report
 
         # Normal completion: write redacted atomic artifacts
         atomic_write_text(plan_path, redact.redact_text(plan_text))
@@ -1398,7 +1574,9 @@ def run_pipeline(
             "status": "ok",
             "partial": False,
             "zdr_required": zdr_required,
-            "base_url": base_url,
+            "require_zdr_header": require_zdr_header,
+            "zdr_header_confirmed": client.zdr_header_confirmed,
+            "base_url": safe_base_url,
             "models": {
                 "planner": planner_model,
                 "implementer": implementer_model,
@@ -1486,6 +1664,32 @@ def self_test() -> int:
     else:
         raise AssertionError("Expected ZdrRequiredError")
 
+    # 4b. 200 response mentioning zdr_provider_required in model text must NOT false-abort
+    ok_client = NanoGptClient(
+        "sk-test-secret-value",
+        transport=lambda _u, _h, _p, _t: (
+            200,
+            {},
+            json.dumps({"choices": [{"message": {"content": "Handle zdr_provider_required cleanly."}}]}),
+        ),
+    )
+    ok_resp = ok_client.chat_completion(model=PLANNER_MODEL, messages=[{"role": "user", "content": "hi"}])
+    assert "zdr_provider_required" in ok_resp["choices"][0]["message"]["content"]
+
+    # 4c. Base URL validation defaults
+    assert validate_base_url(DEFAULT_BASE_URL) == DEFAULT_BASE_URL
+    for bad_base in (
+        "http://api.nano-gpt.com/v1",
+        "https://user:pass@api.nano-gpt.com/v1",
+        "https://evil.example.com/v1",
+    ):
+        try:
+            validate_base_url(bad_base)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Expected bad base_url rejected: {bad_base}")
+
     # 5. ScratchWorkspace + end-to-end mocked 2-stage pipeline
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -1552,7 +1756,10 @@ def _env_float(name: str, default: float) -> float:
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
         return default
-    return float(raw.strip())
+    val = float(raw.strip())
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number, got {raw!r}")
+    return val
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1571,7 +1778,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--prompt-file", type=Path, help="Read prompt text from a local file.")
     ap.add_argument("--repo-path", type=Path, default=Path("."), help="Local repository path to inspect read-only.")
     ap.add_argument("--out-dir", type=Path, help="Output directory for redteam artifacts.")
-    ap.add_argument("--target-url", default=None, help="Optional local target URL (strictly validated).")
+    ap.add_argument("--target-url", default=None, help="Optional local target URL (strictly validated; never contacted).")
     ap.add_argument(
         "--extra-allowed-urls",
         action="append",
@@ -1594,6 +1801,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--planner-model", default=PLANNER_MODEL)
     ap.add_argument("--implementer-model", default=IMPLEMENTER_MODEL)
     ap.add_argument("--base-url", default=None)
+    ap.add_argument(
+        "--allow-custom-base-url",
+        action="store_true",
+        help="Allow custom HTTPS base URLs outside nano-gpt.com (and loopback http:// for local testing).",
+    )
     ap.add_argument("--max-cost-usd", type=float, default=None)
     ap.add_argument("--max-steps", type=int, default=None)
     ap.add_argument("--max-context-tokens", type=int, default=DEFAULT_MAX_CONTEXT_TOKENS)
@@ -1601,6 +1813,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-zdr",
         action="store_true",
         help="Disable ZDR fail-closed enforcement (NOT recommended; ZDR is enforced by default).",
+    )
+    ap.add_argument(
+        "--require-zdr-header",
+        action="store_true",
+        help="Require explicit X-NanoGPT-ZDR-Enforced: true response header on 2xx responses.",
     )
     ap.add_argument(
         "--dry-run",
@@ -1627,13 +1844,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.max_cost_usd is not None
             else _env_float("REDTEAM_MAX_COST_USD", DEFAULT_MAX_COST_USD)
         )
+        if not math.isfinite(max_cost_usd) or max_cost_usd < 0:
+            raise ValueError(f"max_cost_usd must be a finite number >= 0, got {max_cost_usd!r}")
         max_steps = (
             args.max_steps
             if args.max_steps is not None
             else _env_int("REDTEAM_MAX_STEPS", DEFAULT_MAX_STEPS)
         )
+        if max_steps < 0:
+            raise ValueError(f"max_steps must be >= 0, got {max_steps!r}")
     except ValueError as exc:
-        print(f"ERROR: invalid numeric configuration: {exc}", file=sys.stderr)
+        print(f"ERROR: invalid numeric configuration: {redact.redact_text(str(exc))}", file=sys.stderr)
         return EXIT_USAGE
 
     base_url = args.base_url or os.environ.get("NANOGPT_BASE_URL") or DEFAULT_BASE_URL
@@ -1675,22 +1896,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             planner_model=args.planner_model,
             implementer_model=args.implementer_model,
             base_url=base_url,
+            allow_custom_base_url=args.allow_custom_base_url,
             max_cost_usd=max_cost_usd,
             max_steps=max_steps,
             max_context_tokens=args.max_context_tokens,
             zdr_required=not args.no_zdr,
+            require_zdr_header=args.require_zdr_header,
             dry_run=args.dry_run,
         )
     except TargetUrlBlockedError as exc:
-        print(f"ERROR: target URL blocked: {exc}", file=sys.stderr)
+        print(f"ERROR: target URL blocked: {redact.redact_text(str(exc))}", file=sys.stderr)
         return EXIT_USAGE
     except (ZdrRequiredError, NanoGptTransportError) as exc:
         print(f"ERROR: {redact.redact_text(str(exc))}", file=sys.stderr)
         return EXIT_PROVIDER
     except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {redact.redact_text(str(exc))}", file=sys.stderr)
         return EXIT_USAGE
 
+    if code == EXIT_PROVIDER and report.get("error"):
+        print(f"ERROR: {report['error']}", file=sys.stderr)
     print(json.dumps(report, indent=2, sort_keys=True))
     return code
 

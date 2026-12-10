@@ -9,7 +9,7 @@ from typing import Any
 
 REPLACEMENT = "<redacted>"
 SENSITIVE_KEYS = (
-    r"password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"password|passwd|pwd|secret(?:[_-]?key)?|token|api[_-]?key|access[_-]?key|"
     r"private[_-]?key|client[_-]?secret|cookie|session[_-]?(?:token|cookie)"
 )
 _SENSITIVE_KEY_RE = re.compile(rf"(?i)^(?:{SENSITIVE_KEYS})$")
@@ -20,7 +20,7 @@ _PATTERNS = [
     re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
     re.compile(r"\b(AKIA[0-9A-Z]{16})\b"),
     re.compile(r"(?i)([?&](?:token|api[_-]?key|key|signature|sig|secret|access[_-]?token)=)([^&#\s]+)"),
-    re.compile(rf"(?i)\b((?:{SENSITIVE_KEYS})\s*[:=]\s*)([^\s,;]+)"),
+    re.compile(rf"(?i)(?<![A-Za-z0-9])((?:{SENSITIVE_KEYS})\s*[:=]\s*)([^\s,;]+)"),
     re.compile(rf"""(?i)(["']?(?:{SENSITIVE_KEYS})["']?\s*:\s*["'])([^"'\r\n]+)(["'])"""),
     re.compile(r"(?i)(https?://[^\s:/]+:)([^@\s]+)(@)"),
 ]
@@ -65,6 +65,11 @@ def self_test() -> int:
         "github_pat_abcdefghijklmnopqrstuvwxyz0123456789": "<redacted>",
         '{"token":"supersecretvalue"}': '{"token":"<redacted>"}',
         '{"client_secret": "abc123xyz"}': '{"client_secret": "<redacted>"}',
+        "DB_PASSWORD=hunter2": "DB_PASSWORD=<redacted>",
+        "POSTGRES_PASSWORD=pgsecret": "POSTGRES_PASSWORD=<redacted>",
+        "GITHUB_TOKEN=ghp_example123456": "GITHUB_TOKEN=<redacted>",
+        "OPENAI_API_KEY=sk-proj-abc123": "OPENAI_API_KEY=<redacted>",
+        "STRIPE_SECRET_KEY=sk_live_abc123": "STRIPE_SECRET_KEY=<redacted>",
     }
     for raw, expected in cases.items():
         got = redact_text(raw)
