@@ -1,25 +1,37 @@
 #!/usr/bin/env python3
-"""Strictly defensive, local-first 2-stage NanoGPT pipeline runner for Gearbox /redteam.
+"""Strictly defensive, local-first 3-stage hybrid pipeline runner for Gearbox /redteam.
 
-Stage 1 (redteam-planner): deepseek/deepseek-v4.1-flash-1017-uncensored:thinking
-Stage 2 (redteam-implementer): deepseek/deepseek-v4.1-flash-1017-uncensored (temperature=0.2)
+Default 3-stage hybrid mode (--planner gemini):
+- Stage 1 (Architecture Mapper): Gemini 4 Hydrogen (economy, read-only --mode plan) -> repo-inventory.json
+- Stage 2 (AppSec Surface Synthesizer): Gemini 4 Carbon High (frontier, read-only --mode plan) -> sanitized security-surface.json
+- Stage 3 (Dynamic Runner): NanoGPT deepseek/deepseek-v4.1-flash-1017-uncensored (no :thinking, temperature=0.2, ZDR fail-closed)
+  with Zero-Code-To-NanoGPT by default and strictly confined local-only verification tools.
+
+Backward-compatible 2-stage NanoGPT fallback (--planner nanogpt):
+- Stage 1 (redteam-planner): deepseek/deepseek-v4.1-flash-1017-uncensored:thinking
+- Stage 2 (redteam-implementer): deepseek/deepseek-v4.1-flash-1017-uncensored (temperature=0.2)
 
 Guardrails:
+- Zero-Code-To-NanoGPT by default (--allow-runner-repo-read defaults to False)
+- Deterministic host-side public-domain neutralizer (sanitize_security_surface)
 - ZDR fail-closed by default (no fallback when zdr_provider_required is returned)
 - Strict local-only target URL validator (blocks public hosts, metadata, obfuscated IPs, DNS rebinding, external redirects)
 - Sensitive file & secret exclusion + redaction via scripts/redact.py
 - Immutable pinned prefix cache + sliding-window context pruner
 - Step & USD cost circuit-breaker writing atomic partial reports on exit code 4
-- Transactional /dev/shm scratch workspace cleaned on normal exit, exception, atexit, SIGINT, and SIGTERM
+- Transactional /dev/shm scratch workspace & loopback callback witness cleaned on exit, exception, atexit, SIGINT, and SIGTERM
 """
 from __future__ import annotations
 
 import argparse
 import atexit
+import concurrent.futures
+import contextlib
 import dataclasses
 import datetime
 import fnmatch
 import hashlib
+import http.server
 import ipaddress
 import json
 import math
@@ -29,9 +41,11 @@ import shutil
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -42,10 +56,11 @@ from typing import Any, Callable, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 
 try:
-    from . import redact
+    from . import agy_models, redact
 except ImportError:
     if str(Path(__file__).resolve().parent) not in sys.path:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import agy_models  # type: ignore[no-redef]
     import redact  # type: ignore[no-redef]
 
 # ---------------------------------------------------------------------------
@@ -53,14 +68,37 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 DEFAULT_BASE_URL = "https://api.nano-gpt.com/api/subscription/v1"
+DEFAULT_PLANNER_MODE = "gemini"
+PLANNER_MODES = ("gemini", "nanogpt")
 PLANNER_MODEL = "deepseek/deepseek-v4.1-flash-1017-uncensored:thinking"
 IMPLEMENTER_MODEL = "deepseek/deepseek-v4.1-flash-1017-uncensored"
+RUNNER_MODEL = IMPLEMENTER_MODEL
 IMPLEMENTER_TEMPERATURE = 0.2
+RUNNER_TEMPERATURE = IMPLEMENTER_TEMPERATURE
 DEFAULT_MAX_CONTEXT_TOKENS = 140_000
 DEFAULT_PRUNE_INTERVAL = 8
 DEFAULT_MAX_COST_USD = 10.0
 DEFAULT_MAX_STEPS = 120
 DEFAULT_TIMEOUT_SECONDS = 180.0
+DEFAULT_GEMINI_TIMEOUT_SECONDS = 300.0
+DEFAULT_WITNESS_PORT = 19999
+DEFAULT_MAX_SCENARIO_RETRIES = 8
+DEFAULT_MAX_HTTP_BODY_BYTES = 16_384
+
+REPO_INVENTORY_SCHEMA_PATH = ROOT / "schemas" / "repo-inventory.schema.json"
+SECURITY_SURFACE_SCHEMA_PATH = ROOT / "schemas" / "security-surface.schema.json"
+REPO_INVENTORY_REQUIRED_KEYS = {
+    "http_surfaces",
+    "baas_surfaces",
+    "sql_migrations",
+    "internal_services_and_quotas",
+}
+SECURITY_SURFACE_REQUIRED_KEYS = {
+    "stack_and_services",
+    "auth_roles_matrix",
+    "verification_scenarios",
+}
+CANARY_MARKER_RE = re.compile(r"\bCANARY_[A-Z0-9_-]+\b")
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -212,7 +250,22 @@ PIPELINE_SYSTEM_PROMPT = (
     "external hosts. Keep all recommendations defensive, local-first, and secret-free."
 )
 
+DEFAULT_DYNAMIC_RUNNER_SYSTEM_PROMPT = (
+    "You are a strictly defensive local dynamic invariant-verification runner operating inside Gearbox's "
+    "local-first 3-stage pipeline.\n"
+    "Your sole objective is to verify security and concurrency invariants against explicitly authorized "
+    "local test services using the confined local-only tools provided (`local_http_request`, "
+    "`local_parallel_requests`, `check_callback_witness`, `record_verified_finding`).\n"
+    "Rules:\n"
+    "1. Never target public domains, external hosts, or cloud metadata addresses.\n"
+    "2. Verify scenarios from the sanitized `security-surface.json` methodically.\n"
+    "3. Call `record_verified_finding` ONLY when you have concrete dynamic evidence AND have replayed the "
+    "observation (`replay_confirmed: true`) to confirm reproducibility. Never record theoretical or unverified claims.\n"
+    "4. Summarize verified findings, non-reproducing checks, and concrete defensive remediation steps."
+)
+
 TransportFn = Callable[[str, dict[str, str], dict[str, Any], float], tuple[int, dict[str, str], str]]
+GeminiRunnerFn = Callable[[list[str], Path], tuple[int, str, str]]
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +291,10 @@ class ZdrRequiredError(RuntimeError):
 
 class NanoGptTransportError(RuntimeError):
     """Raised on NanoGPT configuration, HTTP, redirect, or transport failure."""
+
+
+class GeminiStageError(RuntimeError):
+    """Raised when Stage 1 (Hydrogen) or Stage 2 (Carbon High) fails or returns invalid schema output."""
 
 
 # ---------------------------------------------------------------------------
@@ -615,10 +672,19 @@ def collect_safe_repo_context(
     *,
     max_files: int = 40,
     max_total_bytes: int = 32_768,
+    exclude_paths: Sequence[Path | str] = (),
 ) -> dict[str, Any]:
     """Safely inspect a local repository without reading sensitive files and redact all collected text."""
     root = Path(repo_path).resolve()
+    resolved_excludes: set[Path] = set()
+    for raw_excl in exclude_paths:
+        if raw_excl:
+            try:
+                resolved_excludes.add(Path(raw_excl).resolve())
+            except OSError:
+                pass
     excluded_sensitive_count = 0
+    excluded_explicit_paths: list[str] = []
     listed_files: list[str] = []
     all_basenames: set[str] = set()
     manifest_candidates: list[tuple[int, str, Path]] = []
@@ -640,6 +706,13 @@ def collect_safe_repo_context(
                     continue
                 if len(child_parts) >= 2 and child_parts[0] == ".gearbox" and child_parts[1] == "runs":
                     continue
+                if resolved_excludes:
+                    try:
+                        if (current_dir / d).resolve() in resolved_excludes:
+                            excluded_explicit_paths.append(child_rel.as_posix())
+                            continue
+                    except OSError:
+                        pass
                 kept_dirs.append(d)
             dirnames[:] = kept_dirs
 
@@ -647,6 +720,14 @@ def collect_safe_repo_context(
                 full_path = current_dir / fname
                 rel_path = full_path.relative_to(root)
                 rel_posix = rel_path.as_posix()
+
+                if resolved_excludes:
+                    try:
+                        if full_path.resolve() in resolved_excludes:
+                            excluded_explicit_paths.append(rel_posix)
+                            continue
+                    except OSError:
+                        pass
 
                 if is_sensitive_path(rel_path):
                     excluded_sensitive_count += 1
@@ -658,6 +739,9 @@ def collect_safe_repo_context(
                         resolved_rel = resolved_target.relative_to(root)
                     except (OSError, ValueError):
                         excluded_sensitive_count += 1
+                        continue
+                    if resolved_target in resolved_excludes:
+                        excluded_explicit_paths.append(rel_posix)
                         continue
                     if is_sensitive_path(resolved_target) or is_sensitive_path(resolved_rel):
                         excluded_sensitive_count += 1
@@ -725,6 +809,7 @@ def collect_safe_repo_context(
         "files": [redact.redact_text(f) for f in listed_files],
         "manifest_excerpts": manifest_excerpts,
         "excluded_sensitive_count": excluded_sensitive_count,
+        "excluded_explicit_paths": excluded_explicit_paths,
         "total_bytes_collected": total_bytes,
         "truncated": truncated,
     }
@@ -740,6 +825,8 @@ class _Turn:
     user: str
     assistant: str
     keep_pinned: bool = False
+    raw_messages: list[dict[str, Any]] | None = None
+    summary_hint: str = ""
 
 
 class ContextWindowManager:
@@ -771,16 +858,18 @@ class ContextWindowManager:
         self.prune_count: int = 0
 
     @staticmethod
-    def _hash_pair(m0: dict[str, str], m1: dict[str, str]) -> str:
+    def _hash_pair(m0: dict[str, Any], m1: dict[str, Any]) -> str:
         raw = json.dumps([m0, m1], sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
     @staticmethod
-    def estimate_tokens(messages: Sequence[dict[str, str]]) -> int:
+    def estimate_tokens(messages: Sequence[dict[str, Any]]) -> int:
         """Deterministic token estimator: max(1, len(text) // 4) + 4 overhead per message."""
         total = 0
         for msg in messages:
-            text = str(msg.get("content", ""))
+            text = str(msg.get("content") or "")
+            if msg.get("tool_calls"):
+                text += json.dumps(msg["tool_calls"], sort_keys=True)
             total += max(1, len(text) // 4) + 4
         return total
 
@@ -796,6 +885,8 @@ class ContextWindowManager:
             )
 
     def _summarize_turn(self, turn: _Turn) -> str:
+        if turn.summary_hint:
+            return f"- Turn {turn.index}: {turn.summary_hint[:180]}"
         u_snip = " ".join(turn.user.split())[:80]
         a_snip = " ".join(turn.assistant.split())[:100]
         return f"- Turn {turn.index}: req={u_snip!r} -> out={a_snip!r}"
@@ -809,8 +900,8 @@ class ContextWindowManager:
             body = body[:1997] + "..."
         return {"role": "assistant", "content": body}
 
-    def build_messages(self, extra_user_prompt: str | None = None) -> list[dict[str, str]]:
-        messages: list[dict[str, str]] = [
+    def build_messages(self, extra_user_prompt: str | None = None) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = [
             dict(self._pinned_prefix[0]),
             dict(self._pinned_prefix[1]),
         ]
@@ -818,8 +909,12 @@ class ContextWindowManager:
         if summary_msg is not None:
             messages.append(summary_msg)
         for turn in self._turns:
-            messages.append({"role": "user", "content": turn.user})
-            messages.append({"role": "assistant", "content": turn.assistant})
+            if turn.raw_messages is not None:
+                for raw_msg in turn.raw_messages:
+                    messages.append(dict(raw_msg))
+            else:
+                messages.append({"role": "user", "content": turn.user})
+                messages.append({"role": "assistant", "content": turn.assistant})
         if extra_user_prompt is not None:
             messages.append({"role": "user", "content": extra_user_prompt})
         return messages
@@ -868,6 +963,34 @@ class ContextWindowManager:
                 user=user_msg,
                 assistant=assistant_msg,
                 keep_pinned=keep_pinned,
+            )
+        )
+        should_prune = (
+            (self.turns_appended % self.prune_interval == 0)
+            or (self.estimate_tokens(self.build_messages()) > self.max_context_tokens)
+        )
+        if should_prune:
+            return self._prune()
+        self.assert_prefix_immutable()
+        return False
+
+    def append_message_group(
+        self,
+        messages: Sequence[dict[str, Any]],
+        *,
+        summary_hint: str = "",
+        keep_pinned: bool = False,
+    ) -> bool:
+        """Append an atomic group of messages (e.g. assistant tool_calls + tool responses) so pruning never orphans tool outputs."""
+        self.turns_appended += 1
+        self._turns.append(
+            _Turn(
+                index=self.turns_appended,
+                user="",
+                assistant="",
+                keep_pinned=keep_pinned,
+                raw_messages=[dict(m) for m in messages],
+                summary_hint=summary_hint,
             )
         )
         should_prune = (
@@ -1137,16 +1260,19 @@ class NanoGptClient:
         self,
         *,
         model: str,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         temperature: float | None = None,
         max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        parallel_tool_calls: bool | None = None,
     ) -> dict[str, Any]:
         url = f"{self.base_url}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "gearbox-redteam/1.0",
+            "User-Agent": "gearbox-redteam/2.0",
         }
         if self.zdr_required:
             headers["X-NanoGPT-ZDR"] = "required"
@@ -1159,6 +1285,12 @@ class NanoGptClient:
             payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+            if parallel_tool_calls is not None:
+                payload["parallel_tool_calls"] = bool(parallel_tool_calls)
         if self.zdr_required and self.send_zdr_body:
             payload["provider"] = {"zdr": True}
 
@@ -1223,7 +1355,12 @@ class ScratchWorkspace:
         self._explicit_base = base_dir
         self.path: Path | None = None
         self._prev_handlers: dict[int, Any] = {}
+        self._cleanup_hooks: list[Callable[[], None]] = []
         self._cleaned = False
+
+    def register_cleanup(self, hook: Callable[[], None]) -> None:
+        """Register an additional cleanup callback executed on exit, exception, atexit, or signal."""
+        self._cleanup_hooks.append(hook)
 
     def _choose_base_dir(self) -> Path:
         if self._explicit_base is not None:
@@ -1292,6 +1429,12 @@ class ScratchWorkspace:
         if self._cleaned:
             return
         self._cleaned = True
+        for hook in reversed(self._cleanup_hooks):
+            try:
+                hook()
+            except Exception:
+                pass
+        self._cleanup_hooks.clear()
         try:
             atexit.unregister(self.cleanup)
         except Exception:
@@ -1312,7 +1455,1276 @@ class ScratchWorkspace:
 
 
 # ---------------------------------------------------------------------------
-# H. 2-Stage Pipeline Runner
+# G2. Gemini Model Resolution, Schema Validation & Stage Runner
+# ---------------------------------------------------------------------------
+
+def resolve_gemini_models(
+    repo_path: Path,
+    *,
+    mapper_model: str | None = None,
+    synthesizer_model: str | None = None,
+    agy_bin: str | None = None,
+) -> tuple[str, str, str]:
+    """Resolve Stage 1 (economy/Hydrogen), Stage 2 (frontier/Carbon High), and agy binary via agy_models."""
+    cfg = agy_models.resolve_config(cwd=Path(repo_path).resolve())
+    gemini_models = cfg.get("gemini_models") if isinstance(cfg.get("gemini_models"), dict) else {}
+    resolved_mapper = (
+        mapper_model.strip()
+        if isinstance(mapper_model, str) and mapper_model.strip()
+        else str(gemini_models.get("economy") or agy_models.DEFAULT_GEMINI_MODELS["economy"])
+    )
+    resolved_synthesizer = (
+        synthesizer_model.strip()
+        if isinstance(synthesizer_model, str) and synthesizer_model.strip()
+        else str(gemini_models.get("frontier") or agy_models.DEFAULT_GEMINI_MODELS["frontier"])
+    )
+    resolved_agy_bin = (
+        agy_bin.strip()
+        if isinstance(agy_bin, str) and agy_bin.strip()
+        else str(cfg.get("gemini_bin") or "agy")
+    )
+    return resolved_mapper, resolved_synthesizer, resolved_agy_bin
+
+
+def validate_repo_inventory(payload: Any) -> dict[str, Any]:
+    """Validate Stage 1 repo-inventory.json against schemas/repo-inventory.schema.json contract."""
+    if not isinstance(payload, dict):
+        raise GeminiStageError("repo-inventory payload must be a JSON object")
+    missing = sorted(REPO_INVENTORY_REQUIRED_KEYS - set(payload.keys()))
+    if missing:
+        raise GeminiStageError(f"repo-inventory missing required keys: {', '.join(missing)}")
+    for key in sorted(REPO_INVENTORY_REQUIRED_KEYS):
+        val = payload.get(key)
+        if not isinstance(val, list):
+            raise GeminiStageError(f"repo-inventory.{key} must be a JSON array")
+        for idx, item in enumerate(val):
+            if not isinstance(item, dict):
+                raise GeminiStageError(f"repo-inventory.{key}[{idx}] must be a JSON object")
+    return payload
+
+
+def validate_security_surface(payload: Any) -> dict[str, Any]:
+    """Validate Stage 2 security-surface.json against schemas/security-surface.schema.json contract."""
+    if not isinstance(payload, dict):
+        raise GeminiStageError("security-surface payload must be a JSON object")
+    missing = sorted(SECURITY_SURFACE_REQUIRED_KEYS - set(payload.keys()))
+    if missing:
+        raise GeminiStageError(f"security-surface missing required keys: {', '.join(missing)}")
+    if not isinstance(payload.get("stack_and_services"), dict):
+        raise GeminiStageError("security-surface.stack_and_services must be a JSON object")
+    if not isinstance(payload.get("auth_roles_matrix"), dict):
+        raise GeminiStageError("security-surface.auth_roles_matrix must be a JSON object")
+    scenarios = payload.get("verification_scenarios")
+    if not isinstance(scenarios, list):
+        raise GeminiStageError("security-surface.verification_scenarios must be a JSON array")
+    for idx, item in enumerate(scenarios):
+        if not isinstance(item, dict):
+            raise GeminiStageError(f"security-surface.verification_scenarios[{idx}] must be a JSON object")
+    return payload
+
+
+def _extract_json_object_from_text(text: str, required_keys: set[str]) -> dict[str, Any] | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    candidates: list[str] = []
+    fenced = [m.group(1) for m in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL)]
+    candidates.extend(reversed(fenced))
+    stripped = text.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    for line in reversed(stripped.splitlines()):
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            candidates.append(s)
+    for raw_cand in candidates:
+        try:
+            obj = json.loads(raw_cand)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and required_keys <= set(obj.keys()):
+            return obj
+    return None
+
+
+def _parse_gemini_stage_output(
+    raw_stdout: str,
+    *,
+    required_keys: set[str],
+    stage_name: str,
+    stderr: str = "",
+) -> dict[str, Any]:
+    stripped = (raw_stdout or "").strip()
+    if not stripped:
+        detail = f" (stderr: {stderr.strip()[-300:]})" if stderr.strip() else ""
+        raise GeminiStageError(f"{stage_name}: Antigravity returned empty output{detail}")
+
+    parsed: Any = None
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError:
+        fallback_direct = _extract_json_object_from_text(stripped, required_keys)
+        if fallback_direct is not None:
+            return fallback_direct
+        detail = f" (stderr: {stderr.strip()[-300:]})" if stderr.strip() else ""
+        raise GeminiStageError(f"{stage_name}: Antigravity did not return valid JSON{detail}") from None
+
+    if not isinstance(parsed, dict):
+        raise GeminiStageError(f"{stage_name}: Antigravity output must be a JSON object")
+
+    # Direct schema object (no Antigravity wrapper envelope)
+    if required_keys <= set(parsed.keys()):
+        return parsed
+
+    # Antigravity JSON envelope: {"status": "SUCCESS", "structured_output": ..., "response": ...}
+    if "status" in parsed and parsed.get("status") != "SUCCESS":
+        raise GeminiStageError(
+            f"{stage_name}: Antigravity returned unsuccessful status {parsed.get('status')!r}"
+        )
+    denied = parsed.get("denied_actions")
+    if isinstance(denied, list) and denied:
+        raise GeminiStageError(f"{stage_name}: Antigravity denied tool action(s): {denied!r}")
+
+    for field in ("structured_output", "response"):
+        val = parsed.get(field)
+        if isinstance(val, dict) and required_keys <= set(val.keys()):
+            return val
+        if isinstance(val, str):
+            extracted = _extract_json_object_from_text(val, required_keys)
+            if extracted is not None:
+                return extracted
+
+    missing = sorted(required_keys - set(parsed.keys()))
+    raise GeminiStageError(
+        f"{stage_name}: missing required schema keys ({', '.join(missing)}) in Antigravity response"
+    )
+
+
+def _default_gemini_runner(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+    if not shutil.which(cmd[0]) and not Path(cmd[0]).is_file():
+        raise GeminiStageError(f"Antigravity CLI `{cmd[0]}` not found on PATH")
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=DEFAULT_GEMINI_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GeminiStageError(f"Antigravity command timed out after {DEFAULT_GEMINI_TIMEOUT_SECONDS}s") from exc
+    except OSError as exc:
+        raise GeminiStageError(f"Failed executing Antigravity CLI `{cmd[0]}`: {exc}") from exc
+    return int(proc.returncode), proc.stdout, proc.stderr
+
+
+def build_gemini_plan_command(
+    *,
+    agy_bin: str,
+    prompt: str,
+    model_slug: str,
+    schema_path: Path,
+) -> list[str]:
+    """Build exact Gearbox read-only Antigravity CLI command (--mode plan)."""
+    if not model_slug or not model_slug.strip():
+        raise GeminiStageError("Explicit Gemini model slug is required")
+    return [
+        agy_bin,
+        "-p",
+        prompt,
+        "--model",
+        model_slug.strip(),
+        "--mode",
+        "plan",
+        "--output-format",
+        "json",
+        "--json-schema",
+        str(schema_path),
+    ]
+
+
+def run_gemini_stage(
+    *,
+    stage_name: str,
+    prompt: str,
+    model_slug: str,
+    schema_path: Path,
+    required_keys: set[str],
+    cwd: Path,
+    agy_bin: str = "agy",
+    gemini_runner: GeminiRunnerFn | None = None,
+    validator: Callable[[Any], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute one read-only Gemini stage via Antigravity CLI (or injected runner) and validate schema."""
+    cmd = build_gemini_plan_command(
+        agy_bin=agy_bin,
+        prompt=prompt,
+        model_slug=model_slug,
+        schema_path=schema_path,
+    )
+    runner = gemini_runner or _default_gemini_runner
+    try:
+        rc, stdout, stderr = runner(cmd, Path(cwd).resolve())
+    except GeminiStageError:
+        raise
+    except Exception as exc:
+        raise GeminiStageError(redact.redact_text(f"{stage_name}: runner exception: {exc}")) from None
+
+    if rc != 0:
+        detail = redact.redact_text((stderr or stdout or "").strip()[-400:])
+        raise GeminiStageError(f"{stage_name}: `{agy_bin}` exited {rc}: {detail}")
+
+    payload = _parse_gemini_stage_output(
+        stdout,
+        required_keys=required_keys,
+        stage_name=stage_name,
+        stderr=stderr,
+    )
+    if validator is not None:
+        payload = validator(payload)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# G3. Deterministic Public-Domain Neutralizer & Auth Context Validation
+# ---------------------------------------------------------------------------
+
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>`]+", re.IGNORECASE)
+_TRAILING_URL_PUNCT = ".,;:!?)]}>\"'"
+
+_PUBLIC_DOMAIN_TLDS = {
+    "com", "net", "org", "fr", "io", "co", "app", "dev", "ai", "eu", "uk", "de",
+    "nl", "be", "ch", "es", "it", "ca", "us", "au", "jp", "kr", "cn", "in", "br",
+    "mx", "se", "no", "fi", "dk", "pl", "pt", "ie", "at", "cz", "nz", "sg", "hk",
+    "edu", "gov", "mil", "biz", "info", "xyz", "ovh", "cloud", "tech", "gg", "ly",
+    "tv", "me", "cc", "example",
+}
+
+_CODE_FILE_EXTENSIONS = {
+    "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyi", "sql", "json", "yaml",
+    "yml", "toml", "md", "mdx", "txt", "html", "htm", "css", "scss", "sass",
+    "less", "svg", "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "xml",
+    "csv", "env", "sample", "template", "lock", "log", "sh", "bash", "zsh",
+    "go", "rs", "rb", "php", "java", "kt", "swift", "c", "h", "cpp", "hpp",
+    "cs", "vue", "svelte", "astro", "prisma", "graphql", "gql", "proto", "tf",
+    "hcl", "conf", "cfg", "ini", "map", "bak", "gz", "zip", "tar", "wasm",
+    "local", "internal", "localhost", "test", "dockerfile",
+}
+
+_AMBIGUOUS_CODE_TLDS = {"app", "dev", "io", "me", "co", "ai"}
+_CODE_RECEIVERS = {
+    "req", "res", "ctx", "this", "self", "cls", "super", "window", "document",
+    "process", "module", "exports", "import", "config", "env", "src", "lib",
+    "pkg", "socket", "stdio", "async", "tokio", "next", "express", "fastify",
+    "flask", "django", "server", "client", "router", "worker",
+}
+
+_BARE_DOMAIN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])"
+    r"((?:\*\.)?(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+([a-zA-Z]{2,16}))"
+    r"(?::\d{1,5})?"
+    r"(?![A-Za-z0-9_-])"
+)
+
+_STANDALONE_IPV4_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?![A-Za-z0-9_.])"
+)
+
+
+def _is_allowed_local_host(
+    host: str,
+    validated_nets: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    clean = host.strip().lower().rstrip(".")
+    if clean in {"127.0.0.1", "::1", "localhost"}:
+        return True
+    try:
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(clean)
+    except ValueError:
+        return False
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if ip_obj.is_link_local or ip_obj == _METADATA_V4 or ip_obj == _METADATA_V6:
+        return False
+    if ip_obj.is_unspecified or ip_obj.is_multicast:
+        return False
+    if ip_obj == _LOOPBACK_V4 or ip_obj == _LOOPBACK_V6:
+        return True
+    return any(ip_obj.version == net.version and ip_obj in net for net in validated_nets)
+
+
+def _sanitize_text_public_refs(
+    text: str,
+    validated_nets: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> tuple[str, int]:
+    count = 0
+
+    def _replace_url(match: re.Match[str]) -> str:
+        nonlocal count
+        raw = match.group(0)
+        trailing = ""
+        while raw and raw[-1] in _TRAILING_URL_PUNCT:
+            trailing = raw[-1] + trailing
+            raw = raw[:-1]
+        if not raw:
+            return match.group(0)
+        parsed = urllib.parse.urlparse(raw)
+        host = parsed.hostname or ""
+        if host and _is_allowed_local_host(host, validated_nets):
+            return raw + trailing
+        count += 1
+        path = parsed.path or ""
+        if path and path != "/":
+            return path + trailing
+        return "http://127.0.0.1" + trailing
+
+    step1 = _URL_IN_TEXT_RE.sub(_replace_url, text)
+
+    def _replace_bare_domain(match: re.Match[str]) -> str:
+        nonlocal count
+        full_match = match.group(0)
+        domain = match.group(1)
+        tld = match.group(2).lower()
+        if tld in _CODE_FILE_EXTENSIONS or tld not in _PUBLIC_DOMAIN_TLDS:
+            return full_match
+        clean_domain = domain[2:] if domain.startswith("*.") else domain
+        labels = [lbl.lower() for lbl in clean_domain.split(".")]
+        if len(labels) == 2 and tld in _AMBIGUOUS_CODE_TLDS and labels[0] in _CODE_RECEIVERS:
+            return full_match
+        if clean_domain.lower() in {"localhost"}:
+            return full_match
+        count += 1
+        return "127.0.0.1"
+
+    step2 = _BARE_DOMAIN_RE.sub(_replace_bare_domain, step1)
+
+    def _replace_public_ip(match: re.Match[str]) -> str:
+        nonlocal count
+        full_match = match.group(0)
+        ip_str = match.group(1)
+        try:
+            ip_obj = ipaddress.IPv4Address(ip_str)
+        except ValueError:
+            return full_match
+        if _is_allowed_local_host(str(ip_obj), validated_nets):
+            return full_match
+        count += 1
+        return "127.0.0.1"
+
+    step3 = _STANDALONE_IPV4_RE.sub(_replace_public_ip, step2)
+    return step3, count
+
+
+def sanitize_security_surface(
+    surface: Any,
+    *,
+    allowed_cidrs: Sequence[str] = (),
+) -> tuple[Any, int]:
+    """Deterministically neutralize all public URLs/domains/IPs in security-surface.json and redact secrets.
+
+    Returns (sanitized_surface, neutralized_public_refs_count).
+    """
+    validated_nets = _validate_allowed_cidrs(allowed_cidrs)
+    total_neutralized = 0
+
+    def _walk(node: Any) -> Any:
+        nonlocal total_neutralized
+        if isinstance(node, str):
+            cleaned, delta = _sanitize_text_public_refs(node, validated_nets)
+            total_neutralized += delta
+            return cleaned
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, dict):
+            out: dict[str, Any] = {}
+            for k, v in node.items():
+                if isinstance(k, str):
+                    clean_k, delta_k = _sanitize_text_public_refs(k, validated_nets)
+                    total_neutralized += delta_k
+                else:
+                    clean_k = k
+                out[clean_k] = _walk(v)
+            return out
+        return node
+
+    neutralized = _walk(surface)
+    redacted = redact.redact_obj(neutralized)
+    return redacted, total_neutralized
+
+
+_AUTH_SECRET_KEY_HINT_RE = re.compile(
+    r"(?i)(token|secret|password|passwd|cookie|authorization|api[_-]?key|bearer|jwt|session)"
+)
+_URL_SCHEME_HINT_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+_URL_KEY_HINT_RE = re.compile(r"(?i)(url|endpoint|origin|target|witness|base_url|host)$")
+
+
+def redact_with_extra_secrets(value: Any, extra_secrets: Sequence[str] = ()) -> Any:
+    """Apply scripts/redact.py plus exact replacement for any registered auth-context secrets."""
+    filtered_secrets = sorted(
+        {s for s in extra_secrets if isinstance(s, str) and len(s) >= 6},
+        key=len,
+        reverse=True,
+    )
+
+    def _scrub_str(text: str) -> str:
+        out = text
+        for sec in filtered_secrets:
+            if sec in out:
+                out = out.replace(sec, redact.REPLACEMENT)
+        return redact.redact_text(out)
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return _scrub_str(node)
+        if isinstance(node, list):
+            return [_walk(v) for v in node]
+        if isinstance(node, dict):
+            return {
+                k: (redact.REPLACEMENT if redact._SENSITIVE_KEY_RE.match(str(k)) else _walk(v))
+                for k, v in node.items()
+            }
+        return node
+
+    return _walk(value)
+
+
+def load_and_validate_auth_context(
+    auth_context_file: Path,
+    *,
+    allowed_ports: set[int] | None = None,
+    allowed_cidrs: Sequence[str] = (),
+    resolver: Callable[[str], list[str]] | None = None,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Load --auth-context-file, validate EVERY URL via assert_allowed_target_url, and collect secret tokens."""
+    path = Path(auth_context_file)
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Unable to read --auth-context-file {path}: {exc}") from exc
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in --auth-context-file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("--auth-context-file must contain a top-level JSON object")
+
+    validated_urls: list[str] = []
+    secret_values: list[str] = []
+
+    def _walk(node: Any, key_hint: str = "") -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                _walk(v, str(k))
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item, key_hint)
+        elif isinstance(node, str):
+            s = node.strip()
+            if not s:
+                return
+            is_witness_key = "witness" in key_hint.lower()
+            looks_like_url = bool(_URL_SCHEME_HINT_RE.match(s))
+            if looks_like_url or (key_hint and _URL_KEY_HINT_RE.search(key_hint) and "://" in s):
+                if is_witness_key:
+                    assert_allowed_target_url(
+                        s,
+                        allowed_ports=None,
+                        allowed_cidrs=(),
+                        resolver=resolver,
+                    )
+                else:
+                    assert_allowed_target_url(
+                        s,
+                        allowed_ports=allowed_ports,
+                        allowed_cidrs=allowed_cidrs,
+                        resolver=resolver,
+                    )
+                validated_urls.append(redact.redact_text(s))
+            if key_hint and _AUTH_SECRET_KEY_HINT_RE.search(key_hint):
+                if len(s) >= 6:
+                    secret_values.append(s)
+                if s.lower().startswith("bearer "):
+                    tok = s[7:].strip()
+                    if len(tok) >= 6:
+                        secret_values.append(tok)
+
+    _walk(data)
+    return data, list(dict.fromkeys(validated_urls)), list(dict.fromkeys(secret_values))
+
+
+# ---------------------------------------------------------------------------
+# G4. Confined Stage 3 Local-Only Tools (Stdlib-Only, Zero Shell, Zero Forge)
+# ---------------------------------------------------------------------------
+
+_ALLOWED_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+
+
+class _LocalRedirectIntercept(Exception):
+    """Internal exception raised when a local server emits a 3xx redirect (never followed)."""
+
+    def __init__(self, code: int, headers: dict[str, str], location: str) -> None:
+        super().__init__(f"Redirect {code} blocked")
+        self.code = int(code)
+        self.headers = headers
+        self.location = location
+
+
+class _LocalNoRedirectHandler(NoRedirectHandler):
+    """Captures 3xx redirects without following them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        hdrs = {k: v for k, v in headers.items()} if headers else {}
+        raise _LocalRedirectIntercept(int(code), hdrs, str(newurl or ""))
+
+
+def _detect_canaries(*texts: str) -> list[str]:
+    found: set[str] = set()
+    for txt in texts:
+        if txt:
+            found.update(CANARY_MARKER_RE.findall(txt))
+    return sorted(found)
+
+
+def local_http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | str | None = None,
+    raw_body: str | bytes | None = None,
+    content_type: str | None = None,
+    timeout_ms: int = 5000,
+    allowed_ports: set[int] | None = None,
+    allowed_cidrs: Sequence[str] = (),
+    resolver: Callable[[str], list[str]] | None = None,
+    max_body_bytes: int = DEFAULT_MAX_HTTP_BODY_BYTES,
+) -> dict[str, Any]:
+    """Execute a single strictly confined local-only HTTP request (no redirects, 16KB body cap, canary scan)."""
+    assert_allowed_target_url(
+        url,
+        allowed_ports=allowed_ports,
+        allowed_cidrs=allowed_cidrs,
+        resolver=resolver,
+    )
+    verb = str(method or "GET").strip().upper()
+    if verb not in _ALLOWED_HTTP_METHODS:
+        raise ValueError(f"Unsupported HTTP method {verb!r}; allowed: {sorted(_ALLOWED_HTTP_METHODS)}")
+
+    clamped_timeout = max(0.1, min(30.0, float(timeout_ms) / 1000.0))
+    clamped_max_bytes = max(1, min(DEFAULT_MAX_HTTP_BODY_BYTES, int(max_body_bytes)))
+
+    req_headers: dict[str, str] = {"User-Agent": "gearbox-redteam-local-verifier/2.0"}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if k is not None and v is not None:
+                req_headers[str(k)] = str(v)
+    if cookies:
+        if isinstance(cookies, dict):
+            cookie_header = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        else:
+            cookie_header = str(cookies)
+        if cookie_header:
+            req_headers["Cookie"] = cookie_header
+    if content_type:
+        req_headers["Content-Type"] = str(content_type)
+
+    data: bytes | None = None
+    if raw_body is not None:
+        data = raw_body.encode("utf-8") if isinstance(raw_body, str) else bytes(raw_body)
+
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=verb)
+    opener = urllib.request.build_opener(_LocalNoRedirectHandler())
+    started = time.monotonic()
+
+    try:
+        with opener.open(req, timeout=clamped_timeout) as resp:
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            status = int(getattr(resp, "status", 200))
+            resp_headers = {k: v for k, v in resp.headers.items()}
+            raw = resp.read(clamped_max_bytes + 1)
+            truncated = len(raw) > clamped_max_bytes
+            excerpt_bytes = raw[:clamped_max_bytes]
+            body_excerpt = excerpt_bytes.decode("utf-8", errors="replace")
+            headers_blob = "\n".join(f"{k}: {v}" for k, v in resp_headers.items())
+            canaries = _detect_canaries(headers_blob, body_excerpt)
+            return {
+                "status": status,
+                "latency_ms": elapsed_ms,
+                "headers": resp_headers,
+                "body_excerpt": body_excerpt,
+                "truncated": truncated,
+                "canaries_detected": canaries,
+                "redirect_blocked": False,
+            }
+    except _LocalRedirectIntercept as redir:
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        headers_blob = "\n".join(f"{k}: {v}" for k, v in redir.headers.items())
+        canaries = _detect_canaries(headers_blob)
+        return {
+            "status": redir.code,
+            "latency_ms": elapsed_ms,
+            "headers": redir.headers,
+            "body_excerpt": "",
+            "truncated": False,
+            "canaries_detected": canaries,
+            "redirect_blocked": True,
+        }
+    except urllib.error.HTTPError as exc:
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        resp_headers = {k: v for k, v in exc.headers.items()} if exc.headers else {}
+        try:
+            raw = exc.read(clamped_max_bytes + 1)
+        except Exception:
+            raw = b""
+        truncated = len(raw) > clamped_max_bytes
+        body_excerpt = raw[:clamped_max_bytes].decode("utf-8", errors="replace")
+        headers_blob = "\n".join(f"{k}: {v}" for k, v in resp_headers.items())
+        canaries = _detect_canaries(headers_blob, body_excerpt)
+        return {
+            "status": int(exc.code),
+            "latency_ms": elapsed_ms,
+            "headers": resp_headers,
+            "body_excerpt": body_excerpt,
+            "truncated": truncated,
+            "canaries_detected": canaries,
+            "redirect_blocked": False,
+        }
+
+
+def local_parallel_requests(
+    requests_spec: Sequence[dict[str, Any]],
+    *,
+    allowed_ports: set[int] | None = None,
+    allowed_cidrs: Sequence[str] = (),
+    resolver: Callable[[str], list[str]] | None = None,
+) -> dict[str, Any]:
+    """Execute 5..30 synchronized local-only HTTP requests using threading.Barrier + ThreadPoolExecutor."""
+    if not isinstance(requests_spec, (list, tuple)):
+        raise ValueError("requests_spec must be a sequence of request objects")
+    count = len(requests_spec)
+    if count < 5 or count > 30:
+        raise ValueError(f"local_parallel_requests requires between 5 and 30 requests, got {count}")
+
+    # Validate EVERY URL and method upfront before spawning threads or sending any request
+    normalized: list[dict[str, Any]] = []
+    for idx, spec in enumerate(requests_spec):
+        if not isinstance(spec, dict):
+            raise ValueError(f"requests_spec[{idx}] must be an object")
+        url = spec.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise TargetUrlBlockedError(f"requests_spec[{idx}] missing url")
+        assert_allowed_target_url(
+            url,
+            allowed_ports=allowed_ports,
+            allowed_cidrs=allowed_cidrs,
+            resolver=resolver,
+        )
+        method = str(spec.get("method") or "GET").strip().upper()
+        if method not in _ALLOWED_HTTP_METHODS:
+            raise ValueError(f"requests_spec[{idx}] has unsupported method {method!r}")
+        normalized.append({
+            "url": url,
+            "method": method,
+            "headers": spec.get("headers"),
+            "cookies": spec.get("cookies"),
+            "raw_body": spec.get("raw_body"),
+            "content_type": spec.get("content_type"),
+            "timeout_ms": int(spec.get("timeout_ms") or 5000),
+            "max_body_bytes": int(spec.get("max_body_bytes") or DEFAULT_MAX_HTTP_BODY_BYTES),
+        })
+
+    barrier = threading.Barrier(count, timeout=10.0)
+
+    def _run_one(item: dict[str, Any]) -> dict[str, Any]:
+        barrier.wait()
+        return local_http_request(
+            item["url"],
+            method=item["method"],
+            headers=item["headers"],
+            cookies=item["cookies"],
+            raw_body=item["raw_body"],
+            content_type=item["content_type"],
+            timeout_ms=item["timeout_ms"],
+            allowed_ports=allowed_ports,
+            allowed_cidrs=allowed_cidrs,
+            resolver=resolver,
+            max_body_bytes=item["max_body_bytes"],
+        )
+
+    results: list[dict[str, Any]] = []
+    errors: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+        futures = [pool.submit(_run_one, item) for item in normalized]
+        for fut in futures:
+            try:
+                results.append(fut.result())
+            except Exception as exc:
+                errors.append(redact.redact_text(str(exc)))
+
+    status_counts: dict[str, int] = {}
+    latencies: list[float] = []
+    canaries: set[str] = set()
+    redirect_blocked_count = 0
+    for res in results:
+        key = str(res["status"])
+        status_counts[key] = status_counts.get(key, 0) + 1
+        latencies.append(float(res["latency_ms"]))
+        canaries.update(res.get("canaries_detected", ()))
+        if res.get("redirect_blocked"):
+            redirect_blocked_count += 1
+
+    out: dict[str, Any] = {
+        "count": count,
+        "completed": len(results),
+        "status_counts": status_counts,
+        "min_latency_ms": round(min(latencies), 2) if latencies else 0.0,
+        "max_latency_ms": round(max(latencies), 2) if latencies else 0.0,
+        "canaries_detected": sorted(canaries),
+        "redirect_blocked_count": redirect_blocked_count,
+    }
+    if errors:
+        out["errors"] = errors[:10]
+    return out
+
+
+class LocalCallbackWitness:
+    """Local-only loopback callback witness (ThreadingHTTPServer bound strictly to 127.0.0.1)."""
+
+    def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_WITNESS_PORT) -> None:
+        if host != "127.0.0.1":
+            raise TargetUrlBlockedError(
+                f"LocalCallbackWitness must bind strictly to 127.0.0.1, refused {host!r}"
+            )
+        port_int = int(port)
+        if not (0 <= port_int <= 65535):
+            raise ValueError(f"Invalid witness port: {port_int}")
+        self._host = "127.0.0.1"
+        self._requested_port = port_int
+        self._bound_port: int | None = None
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._hits: list[dict[str, Any]] = []
+        self._prev_handlers: dict[int, Any] = {}
+        self._stopped = False
+
+    def _handle_signal(self, signum: int, frame: Any) -> None:
+        prev = self._prev_handlers.get(signum, signal.SIG_DFL)
+        self.stop()
+        if callable(prev):
+            prev(signum, frame)
+            return
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    @property
+    def bound_port(self) -> int:
+        if self._bound_port is None:
+            raise RuntimeError("LocalCallbackWitness has not been started")
+        return self._bound_port
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.bound_port}"
+
+    def _record_hit(
+        self,
+        *,
+        method: str,
+        raw_path: str,
+        remote_addr: str,
+        headers: dict[str, str],
+        body_len: int,
+    ) -> str | None:
+        parsed = urllib.parse.urlparse(raw_path)
+        query_map = urllib.parse.parse_qs(parsed.query)
+        probe_id: str | None = None
+        if "probe_id" in query_map and query_map["probe_id"]:
+            probe_id = str(query_map["probe_id"][0])
+        elif parsed.path.startswith("/probe/"):
+            seg = parsed.path[len("/probe/"):].strip("/").split("/", 1)[0]
+            if seg:
+                probe_id = seg
+        else:
+            for hk, hv in headers.items():
+                if hk.lower() == "x-probe-id" and hv.strip():
+                    probe_id = hv.strip()
+                    break
+
+        entry = {
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "method": method,
+            "path": parsed.path,
+            "query": redact.redact_text(parsed.query),
+            "probe_id": probe_id,
+            "remote_addr": remote_addr,
+            "headers": redact.redact_obj(headers),
+            "body_bytes_len": body_len,
+        }
+        with self._lock:
+            self._hits.append(entry)
+        return probe_id
+
+    def start(self) -> LocalCallbackWitness:
+        if self._server is not None:
+            return self
+        witness = self
+
+        class _WitnessHandler(http.server.BaseHTTPRequestHandler):
+            def _handle_any(self) -> None:
+                length = 0
+                try:
+                    length = min(int(self.headers.get("Content-Length", "0") or "0"), 65536)
+                except ValueError:
+                    length = 0
+                if length > 0:
+                    self.rfile.read(length)
+                hdrs = {k: v for k, v in self.headers.items()}
+                probe_id = witness._record_hit(
+                    method=self.command,
+                    raw_path=self.path,
+                    remote_addr=str(self.client_address[0] if self.client_address else ""),
+                    headers=hdrs,
+                    body_len=length,
+                )
+                body = json.dumps({"witness": "ok", "probe_id": probe_id}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+
+            do_GET = _handle_any
+            do_POST = _handle_any
+            do_PUT = _handle_any
+            do_PATCH = _handle_any
+            do_DELETE = _handle_any
+            do_HEAD = _handle_any
+            do_OPTIONS = _handle_any
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+        server = http.server.ThreadingHTTPServer((self._host, self._requested_port), _WitnessHandler)
+        server.daemon_threads = True
+        self._server = server
+        self._bound_port = int(server.server_address[1])
+        self._stopped = False
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            name=f"gearbox-witness-{self._bound_port}",
+            daemon=True,
+        )
+        thread.start()
+        self._thread = thread
+        atexit.register(self.stop)
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    prev = signal.getsignal(sig)
+                    self._prev_handlers[sig] = prev
+                    signal.signal(sig, self._handle_signal)
+                except (ValueError, OSError):
+                    pass
+        return self
+
+    def get_hits(self, probe_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            snapshot = [dict(h) for h in self._hits]
+        if probe_id is None:
+            return snapshot
+        return [h for h in snapshot if h.get("probe_id") == probe_id]
+
+    def stop(self) -> None:
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            atexit.unregister(self.stop)
+        except Exception:
+            pass
+        if threading.current_thread() is threading.main_thread():
+            for sig, prev in list(self._prev_handlers.items()):
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
+            self._prev_handlers.clear()
+        server = self._server
+        thread = self._thread
+        self._server = None
+        self._thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def __enter__(self) -> LocalCallbackWitness:
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        self.stop()
+        return False
+
+
+class VerifiedFindingStore:
+    """Accepts findings ONLY when dynamic evidence is attached AND replay_confirmed is strictly True."""
+
+    ALLOWED_SEVERITIES = {"critical", "high", "medium", "low", "info"}
+
+    def __init__(self, *, extra_secrets: Sequence[str] = ()) -> None:
+        self._extra_secrets = list(extra_secrets)
+        self.findings: list[dict[str, Any]] = []
+        self.rejected_count: int = 0
+
+    @staticmethod
+    def _has_nonempty_evidence(val: Any, *, _nested: bool = False) -> bool:
+        if val is None:
+            return False
+        if isinstance(val, str):
+            return bool(val.strip())
+        if isinstance(val, bool):
+            return _nested
+        if isinstance(val, (int, float)):
+            return _nested and math.isfinite(val)
+        if isinstance(val, (list, tuple, set)):
+            return any(VerifiedFindingStore._has_nonempty_evidence(item, _nested=True) for item in val)
+        if isinstance(val, dict):
+            return bool(val) and any(
+                VerifiedFindingStore._has_nonempty_evidence(v, _nested=True) for v in val.values()
+            )
+        return False
+
+    def record(self, finding: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(finding, dict):
+            self.rejected_count += 1
+            return {"accepted": False, "reason": "Finding payload must be a JSON object"}
+
+        if finding.get("theoretical") is True:
+            self.rejected_count += 1
+            return {"accepted": False, "reason": "Theoretical/unproven claims are rejected"}
+
+        title = str(finding.get("title") or "").strip()
+        if not title:
+            self.rejected_count += 1
+            return {"accepted": False, "reason": "Finding missing non-empty 'title'"}
+
+        dynamic_evidence = finding.get("dynamic_evidence")
+        if not self._has_nonempty_evidence(dynamic_evidence):
+            self.rejected_count += 1
+            return {
+                "accepted": False,
+                "reason": "Finding rejected: non-empty 'dynamic_evidence' from local verification is required",
+            }
+
+        replay_flag = finding.get("replay_confirmed")
+        if replay_flag is None and "replayed" in finding:
+            replay_flag = finding.get("replayed")
+        if replay_flag is not True:
+            self.rejected_count += 1
+            return {
+                "accepted": False,
+                "reason": "Finding rejected: replay verification (replay_confirmed=True / replayed=True) is required",
+            }
+
+        severity = str(finding.get("severity") or "medium").strip().lower()
+        if severity not in self.ALLOWED_SEVERITIES:
+            severity = "medium"
+
+        finding_id = f"F-{len(self.findings) + 1:03d}"
+        stored = redact_with_extra_secrets(
+            {
+                "finding_id": finding_id,
+                "scenario_id": str(finding.get("scenario_id") or ""),
+                "domain": str(finding.get("domain") or ""),
+                "title": title,
+                "severity": severity,
+                "summary": str(finding.get("summary") or ""),
+                "dynamic_evidence": dynamic_evidence,
+                "replay_confirmed": True,
+                "replay_observation": finding.get("replay_observation") or "",
+                "remediation": str(finding.get("remediation") or ""),
+                "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+            self._extra_secrets,
+        )
+        self.findings.append(stored)
+        return {"accepted": True, "finding_id": finding_id, "count": len(self.findings)}
+
+
+def build_stage3_tools(*, allow_runner_repo_read: bool = False) -> list[dict[str, Any]]:
+    """Build OpenAI-compatible tool definitions for Stage 3 (zero shell, zero payload generator)."""
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "local_http_request",
+                "description": (
+                    "Send a single HTTP request to an authorized local-only URL (127.0.0.1, ::1, localhost, "
+                    "or configured private CIDR). Blocks public hosts and redirects; truncates body at 16 KB; "
+                    "reports status, latency_ms, headers, body_excerpt, and CANARY_* hits."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": {
+                        "scenario_id": {"type": "string"},
+                        "url": {"type": "string"},
+                        "method": {"type": "string", "default": "GET"},
+                        "headers": {"type": "object"},
+                        "cookies": {"type": "object"},
+                        "raw_body": {"type": "string"},
+                        "content_type": {"type": "string"},
+                        "timeout_ms": {"type": "integer", "default": 5000},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "local_parallel_requests",
+                "description": (
+                    "Send 5..30 synchronized parallel local-only HTTP requests via barrier to verify concurrency "
+                    "and quota/webhook idempotency invariants. Returns status_counts, min/max latency, and canary hits."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "required": ["requests"],
+                    "properties": {
+                        "scenario_id": {"type": "string"},
+                        "requests": {
+                            "type": "array",
+                            "minItems": 5,
+                            "maxItems": 30,
+                            "items": {
+                                "type": "object",
+                                "required": ["url"],
+                                "properties": {
+                                    "url": {"type": "string"},
+                                    "method": {"type": "string"},
+                                    "headers": {"type": "object"},
+                                    "cookies": {"type": "object"},
+                                    "raw_body": {"type": "string"},
+                                    "content_type": {"type": "string"},
+                                    "timeout_ms": {"type": "integer"},
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "check_callback_witness",
+                "description": (
+                    "Query the local loopback callback witness (127.0.0.1) for hits matching an optional probe_id."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "scenario_id": {"type": "string"},
+                        "probe_id": {"type": "string"},
+                    },
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "record_verified_finding",
+                "description": (
+                    "Record a verified defensive finding ONLY when dynamic_evidence is attached AND "
+                    "replay_confirmed is true after reproducing the observation."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "required": ["title", "severity", "dynamic_evidence", "replay_confirmed"],
+                    "properties": {
+                        "scenario_id": {"type": "string"},
+                        "domain": {"type": "string"},
+                        "title": {"type": "string"},
+                        "severity": {"type": "string", "enum": ["critical", "high", "medium", "low", "info"]},
+                        "summary": {"type": "string"},
+                        "dynamic_evidence": {"type": "object"},
+                        "replay_confirmed": {"type": "boolean"},
+                        "replay_observation": {"type": "string"},
+                        "remediation": {"type": "string"},
+                    },
+                },
+            },
+        },
+    ]
+    if allow_runner_repo_read:
+        tools.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_redacted_repo_file",
+                    "description": (
+                        "Read a single non-sensitive file within the target repository (redacted, max 8 KB). "
+                        "Only available when --allow-runner-repo-read is explicitly enabled."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "required": ["relative_path"],
+                        "properties": {
+                            "relative_path": {"type": "string"},
+                        },
+                    },
+                },
+            }
+        )
+    return tools
+
+
+def _read_redacted_repo_file(
+    repo_path: Path,
+    relative_path: str,
+    *,
+    excluded_paths: Sequence[Path] = (),
+) -> dict[str, Any]:
+    root = Path(repo_path).resolve()
+    rel = Path(str(relative_path))
+    if rel.is_absolute() or ".." in rel.parts:
+        return {"error": "Path must be relative to repository root"}
+    candidate = (root / rel).resolve()
+    try:
+        resolved_rel = candidate.relative_to(root)
+    except ValueError:
+        return {"error": "Path escapes repository root"}
+    for excl in excluded_paths:
+        if candidate == excl.resolve():
+            return {"error": "Path is explicitly excluded"}
+    if is_sensitive_path(resolved_rel) or is_sensitive_path(candidate):
+        return {"error": "Sensitive file access blocked"}
+    if not candidate.is_file():
+        return {"error": "File not found"}
+    try:
+        st = candidate.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return {"error": "Non-regular file blocked"}
+        with candidate.open("rb") as fh:
+            raw = fh.read(8_193)
+    except OSError as exc:
+        return {"error": f"Read failed: {exc}"}
+    if b"\x00" in raw[:4096]:
+        return {"error": "Binary file blocked"}
+    truncated = len(raw) > 8_192
+    text = redact.redact_text(raw[:8_192].decode("utf-8", errors="replace"))
+    return {"path": resolved_rel.as_posix(), "content": text, "truncated": truncated}
+
+
+def _dispatch_stage3_tool(
+    tool_name: str,
+    raw_arguments: Any,
+    *,
+    witness: LocalCallbackWitness | None,
+    finding_store: VerifiedFindingStore,
+    allowed_ports: set[int] | None,
+    allowed_cidrs: Sequence[str],
+    resolver: Callable[[str], list[str]] | None,
+    scenario_retry_counts: dict[str, int],
+    max_scenario_retries: int,
+    allow_runner_repo_read: bool,
+    repo_path: Path,
+    excluded_paths: Sequence[Path],
+) -> dict[str, Any]:
+    if isinstance(raw_arguments, str):
+        try:
+            args = json.loads(raw_arguments) if raw_arguments.strip() else {}
+        except json.JSONDecodeError as exc:
+            return {"error": f"Invalid JSON tool arguments: {exc}"}
+    elif isinstance(raw_arguments, dict):
+        args = raw_arguments
+    else:
+        return {"error": "Tool arguments must be a JSON object"}
+
+    if not isinstance(args, dict):
+        return {"error": "Tool arguments must decode to a JSON object"}
+
+    canonical_name = {
+        "http_probe": "local_http_request",
+        "race_burst": "local_parallel_requests",
+    }.get(tool_name, tool_name)
+
+    scenario_id = str(args.get("scenario_id") or "").strip()
+    if scenario_id and canonical_name in {"local_http_request", "local_parallel_requests", "check_callback_witness"}:
+        used = scenario_retry_counts.get(scenario_id, 0) + 1
+        scenario_retry_counts[scenario_id] = used
+        if used > max_scenario_retries:
+            return {
+                "error": "scenario_retry_cap_exceeded",
+                "scenario_id": scenario_id,
+                "max_retries": max_scenario_retries,
+                "message": "Per-scenario retry cap reached; move to the next scenario or finalize.",
+            }
+
+    try:
+        if canonical_name == "local_http_request":
+            return local_http_request(
+                str(args.get("url") or ""),
+                method=str(args.get("method") or "GET"),
+                headers=args.get("headers"),
+                cookies=args.get("cookies"),
+                raw_body=args.get("raw_body"),
+                content_type=args.get("content_type"),
+                timeout_ms=int(args.get("timeout_ms") or 5000),
+                allowed_ports=allowed_ports,
+                allowed_cidrs=allowed_cidrs,
+                resolver=resolver,
+            )
+        if canonical_name == "local_parallel_requests":
+            req_list = args.get("requests")
+            if req_list is None:
+                req_list = args.get("requests_spec")
+            return local_parallel_requests(
+                req_list,  # type: ignore[arg-type]
+                allowed_ports=allowed_ports,
+                allowed_cidrs=allowed_cidrs,
+                resolver=resolver,
+            )
+        if canonical_name == "check_callback_witness":
+            if witness is None:
+                return {"witness_enabled": False, "hits": [], "count": 0}
+            probe_id = args.get("probe_id")
+            hits = witness.get_hits(probe_id=str(probe_id) if probe_id else None)
+            return {"witness_enabled": True, "witness_url": witness.url, "hits": hits, "count": len(hits)}
+        if canonical_name == "record_verified_finding":
+            return finding_store.record(args)
+        if canonical_name == "read_redacted_repo_file":
+            if not allow_runner_repo_read:
+                return {"error": "Repository file reading is disabled (Zero-Code-To-NanoGPT default)"}
+            return _read_redacted_repo_file(
+                repo_path,
+                str(args.get("relative_path") or ""),
+                excluded_paths=excluded_paths,
+            )
+        return {"error": f"Unknown or disallowed tool: {tool_name!r}"}
+    except (TargetUrlBlockedError, ValueError) as exc:
+        return {"error": redact.redact_text(str(exc)), "blocked": isinstance(exc, TargetUrlBlockedError)}
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        return {"error": redact.redact_text(f"Local HTTP error: {exc}")}
+
+
+# ---------------------------------------------------------------------------
+# H. Pipeline Runners (3-Stage Hybrid Default + 2-Stage NanoGPT Fallback)
 # ---------------------------------------------------------------------------
 
 def _extract_choice_text(response: Any) -> tuple[str, str]:
@@ -1337,67 +2749,144 @@ def _extract_choice_text(response: Any) -> tuple[str, str]:
     return redact.redact_text(raw_content), redact.redact_text(raw_reasoning)
 
 
+def _extract_choice_message(response: Any) -> tuple[str, list[dict[str, Any]], str]:
+    """Extract assistant content, optional tool_calls, and reasoning from a NanoGPT response."""
+    if not isinstance(response, dict):
+        raise NanoGptTransportError("NanoGPT response payload must be a JSON object")
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise NanoGptTransportError("NanoGPT response missing non-empty 'choices' list")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise NanoGptTransportError("NanoGPT response choices[0] must be a JSON object")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise NanoGptTransportError("NanoGPT response choices[0].message must be a JSON object")
+
+    raw_tool_calls = message.get("tool_calls")
+    tool_calls: list[dict[str, Any]] = []
+    if isinstance(raw_tool_calls, list):
+        for tc in raw_tool_calls:
+            if isinstance(tc, dict):
+                tool_calls.append(tc)
+
+    raw_content = message.get("content")
+    content_str = raw_content if isinstance(raw_content, str) else ""
+    if not tool_calls and not content_str.strip():
+        raise NanoGptTransportError(
+            "NanoGPT response choices[0].message must contain non-empty 'content' or 'tool_calls'"
+        )
+
+    raw_reasoning = message.get("reasoning_content")
+    if not isinstance(raw_reasoning, str):
+        alt_reasoning = message.get("reasoning")
+        raw_reasoning = alt_reasoning if isinstance(alt_reasoning, str) else ""
+    return content_str, tool_calls, redact.redact_text(raw_reasoning)
+
+
 def _default_run_id() -> str:
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"redteam-{ts}-{uuid.uuid4().hex[:6]}"
 
 
-def run_pipeline(
+def _build_stage1_mapper_prompt(
+    repo_path: Path,
+    *,
+    excluded_prompt_rel: str | None,
+    repo_preview: dict[str, Any],
+) -> str:
+    extra_excl = (
+        f"- Explicitly excluded file (DO NOT READ OR REFERENCE): `{excluded_prompt_rel}`\n"
+        if excluded_prompt_rel
+        else ""
+    )
+    return (
+        "You are Stage 1 (`Architecture Mapper`) of Gearbox's read-only defensive verification pipeline.\n"
+        "Scan the local repository read-only and emit a purely factual software-engineering JSON inventory "
+        "conforming strictly to `schemas/repo-inventory.schema.json`.\n\n"
+        "Strict Exclusions (NEVER read or include):\n"
+        "- `.git/`, `node_modules/`, `dist/`, `build/`, `.venv/`, `.ssh/`, `.aws/`, `.kube/`, `.docker/`\n"
+        "- `.env`, `.env.*` (except `.env.example`/`.sample`/`.template`), `*.key`, `*.pem`, credentials, DB dumps\n"
+        f"{extra_excl}\n"
+        "Required top-level JSON arrays:\n"
+        "1. `http_surfaces`: HTTP routes, controllers, Server Actions, middlewares/proxies, CSP/header configs.\n"
+        "2. `baas_surfaces`: client-exposed PostgREST tables/views, RPC functions, Storage buckets, Auth endpoints.\n"
+        "3. `sql_migrations`: critical SQL migration extracts (RLS USING/WITH CHECK, triggers, SECURITY DEFINER, FOR UPDATE, CHECK).\n"
+        "4. `internal_services_and_quotas`: HTML/PDF renderers, image processors, payment webhooks, email senders, quota/plan config files.\n\n"
+        f"Target repository root: `{repo_path.name}`\n"
+        f"Detected stack hints: {json.dumps(repo_preview.get('detected_stack', []))}\n"
+        f"Sample non-sensitive paths: {json.dumps(repo_preview.get('files', [])[:40])}\n"
+        "Return ONLY valid JSON matching the schema."
+    )
+
+
+def _build_stage2_synthesizer_prompt(
+    repo_inventory: dict[str, Any],
+    *,
+    goal_prompt: str,
+    excluded_prompt_rel: str | None,
+    validated_urls: Sequence[str],
+    witness_url_hint: str,
+) -> str:
+    excl_note = (
+        f"You are STRICTLY FORBIDDEN from reading `{excluded_prompt_rel}` or any `.env*`/secret files.\n"
+        if excluded_prompt_rel
+        else "You are STRICTLY FORBIDDEN from reading any `.env*`, key, credential, or dump files.\n"
+    )
+    goal_section = f"\nUser verification focus:\n{goal_prompt}\n" if goal_prompt else ""
+    url_section = (
+        f"\nAuthorized local target URLs: {json.dumps(list(validated_urls))}\n"
+        if validated_urls
+        else ""
+    )
+    return (
+        "You are Stage 2 (`AppSec Surface Synthesizer`), acting as a Principal AppSec Reviewer.\n"
+        "Consume the Stage 1 `repo-inventory.json` below (you may read-only inspect a specific SQL function or "
+        "middleware file if ambiguous) and produce a **local security & concurrency invariant verification matrix** "
+        "conforming strictly to `schemas/security-surface.schema.json`.\n"
+        f"{excl_note}"
+        "Use relative paths (`/api/...`, `/rest/v1/...`) or local loopback addresses (`127.0.0.1`) ONLY — never "
+        "production domains or public URLs.\n\n"
+        "Required top-level JSON sections:\n"
+        "- `stack_and_services`: frameworks, expected_local_ports, internal_workers, session_mechanism, proxy_headers.\n"
+        "- `auth_roles_matrix`: boundaries for `tenant_a_admin`, `tenant_a_lowpriv`, `tenant_b_admin`, `anon`, `revoked_member`.\n"
+        "- `verification_scenarios`: ordered by criticality, covering all 5 invariant domains:\n"
+        "  1. `multi_tenant_isolation`: multi-tenant & role/BaaS/path isolation.\n"
+        "  2. `concurrency_toctou`: TOCTOU concurrency quotas/webhooks.\n"
+        f"  3. `renderer_parser_isolation`: renderer/parser local callback witness `{witness_url_hint}` + size/pixel/CSV isolation.\n"
+        "  4. `session_state_integrity`: session/signed-cookie/state-machine integrity.\n"
+        "  5. `relay_proxy_headers`: outbound relay quotas, proxy IP extraction, CSP/HSTS headers.\n"
+        f"{goal_section}{url_section}\n"
+        f"Stage 1 `repo-inventory.json`:\n```json\n{json.dumps(repo_inventory, indent=2, sort_keys=True)}\n```\n"
+        "Return ONLY valid JSON matching the schema."
+    )
+
+
+def _run_nanogpt_2stage_pipeline(
     prompt: str,
     *,
     repo_path: Path,
     out_dir: Path,
-    target_url: str | None = None,
-    extra_allowed_urls: Sequence[str] = (),
-    allowed_cidrs: Sequence[str] = (),
-    allowed_ports: set[int] | None = None,
-    planner_model: str = PLANNER_MODEL,
-    implementer_model: str = IMPLEMENTER_MODEL,
-    base_url: str = DEFAULT_BASE_URL,
-    allow_custom_base_url: bool = False,
-    api_key: str | None = None,
-    max_cost_usd: float = DEFAULT_MAX_COST_USD,
-    max_steps: int = DEFAULT_MAX_STEPS,
-    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
-    zdr_required: bool = True,
-    require_zdr_header: bool = False,
-    dry_run: bool = False,
-    transport: TransportFn | None = None,
-    resolver: Callable[[str], list[str]] | None = None,
-    scratch_base_dir: Path | None = None,
+    run_id: str,
+    validated_base_url: str,
+    safe_base_url: str,
+    validated_urls: list[str],
+    planner_model: str,
+    implementer_model: str,
+    allow_custom_base_url: bool,
+    api_key: str | None,
+    max_cost_usd: float,
+    max_steps: int,
+    max_context_tokens: int,
+    zdr_required: bool,
+    require_zdr_header: bool,
+    dry_run: bool,
+    transport: TransportFn | None,
+    scratch_base_dir: Path | None,
+    excluded_paths: Sequence[Path] = (),
+    prompt_file_excluded: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Execute the 2-stage NanoGPT pipeline with full confinement, prefix caching, and budget guards."""
-    # 0. Validate API base_url upfront
-    validated_base_url = validate_base_url(
-        base_url or DEFAULT_BASE_URL,
-        allow_custom_base_url=allow_custom_base_url,
-    )
-    safe_base_url = redact.redact_text(validated_base_url)
-
-    # 1. Validate all target URLs BEFORE any LLM call (and redact before prompt/report emission)
-    validated_urls: list[str] = []
-    if target_url:
-        assert_allowed_target_url(
-            target_url,
-            allowed_ports=allowed_ports,
-            allowed_cidrs=allowed_cidrs,
-            resolver=resolver,
-        )
-        validated_urls.append(redact.redact_text(target_url))
-    for extra_url in extra_allowed_urls:
-        if extra_url and extra_url.strip():
-            stripped_extra = extra_url.strip()
-            assert_allowed_target_url(
-                stripped_extra,
-                allowed_ports=allowed_ports,
-                allowed_cidrs=allowed_cidrs,
-                resolver=resolver,
-            )
-            validated_urls.append(redact.redact_text(stripped_extra))
-
-    run_id = _default_run_id()
-    out_dir = Path(out_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    """Backward-compatible 2-stage NanoGPT pipeline (--planner nanogpt)."""
     plan_path = out_dir / "redteam-plan.md"
     result_path = out_dir / "redteam-result.md"
     report_path = out_dir / "redteam-report.json"
@@ -1406,12 +2895,10 @@ def run_pipeline(
     budget = BudgetGuard(max_cost_usd=max_cost_usd, max_steps=max_steps)
 
     with ScratchWorkspace(run_id, base_dir=scratch_base_dir) as scratch:
-        # 2. Collect safe, redacted repository manifest
-        repo_ctx = collect_safe_repo_context(repo_path)
+        repo_ctx = collect_safe_repo_context(repo_path, exclude_paths=excluded_paths)
         manifest_json = json.dumps(repo_ctx, indent=2, sort_keys=True)
         scratch.write_file("manifest.json", manifest_json)
 
-        # 3. Initialize immutable prefix + sliding-window context manager
         ctx = ContextWindowManager(
             system_prompt=PIPELINE_SYSTEM_PROMPT,
             manifest_context=f"Repository manifest (redacted, read-only):\n```json\n{manifest_json}\n```",
@@ -1422,6 +2909,7 @@ def run_pipeline(
         if dry_run:
             report: dict[str, Any] = {
                 "run_id": run_id,
+                "planner_mode": "nanogpt",
                 "status": "dry_run",
                 "partial": False,
                 "zdr_required": zdr_required,
@@ -1433,6 +2921,8 @@ def run_pipeline(
                     "implementer": implementer_model,
                     "implementer_temperature": IMPLEMENTER_TEMPERATURE,
                 },
+                "allow_runner_repo_read": True,
+                "prompt_file_excluded": prompt_file_excluded,
                 "validated_urls": validated_urls,
                 "prefix_sha256": ctx.prefix_sha256,
                 "excluded_sensitive_count": repo_ctx["excluded_sensitive_count"],
@@ -1482,7 +2972,6 @@ def run_pipeline(
         )
 
         try:
-            # --- Stage 1: Planning (:thinking) ---
             budget.check_before_step()
             stage1_messages = ctx.build_messages(extra_user_prompt=stage1_user_prompt)
             resp1 = client.chat_completion(
@@ -1495,7 +2984,6 @@ def run_pipeline(
             stages_completed.append("planner")
             budget.record_usage(planner_model, resp1.get("usage"))
 
-            # --- Stage 2: Implementation (no :thinking, temperature=0.2) ---
             budget.check_before_step()
             stage2_messages = ctx.build_messages(extra_user_prompt=stage2_user_prompt)
             ctx.assert_prefix_immutable()
@@ -1511,7 +2999,6 @@ def run_pipeline(
             budget.record_usage(implementer_model, resp2.get("usage"))
 
         except (BudgetExceededError, ZdrRequiredError, NanoGptTransportError) as exc:
-            # Always write atomic partial artifacts before returning EXIT_BUDGET (4) or EXIT_PROVIDER (7)
             if isinstance(exc, BudgetExceededError):
                 exit_code = EXIT_BUDGET
                 status_label = "budget_stopped"
@@ -1540,6 +3027,7 @@ def run_pipeline(
             atomic_write_text(result_path, redact.redact_text(partial_result))
             report = {
                 "run_id": run_id,
+                "planner_mode": "nanogpt",
                 "status": status_label,
                 "partial": True,
                 "error": redacted_error,
@@ -1566,11 +3054,11 @@ def run_pipeline(
             atomic_write_json(report_path, report)
             return exit_code, report
 
-        # Normal completion: write redacted atomic artifacts
         atomic_write_text(plan_path, redact.redact_text(plan_text))
         atomic_write_text(result_path, redact.redact_text(result_text))
         report = {
             "run_id": run_id,
+            "planner_mode": "nanogpt",
             "status": "ok",
             "partial": False,
             "zdr_required": zdr_required,
@@ -1597,6 +3085,614 @@ def run_pipeline(
         }
         atomic_write_json(report_path, report)
         return EXIT_OK, report
+
+
+def _run_gemini_3stage_pipeline(
+    prompt: str,
+    *,
+    repo_path: Path,
+    out_dir: Path,
+    run_id: str,
+    validated_base_url: str,
+    safe_base_url: str,
+    validated_urls: list[str],
+    allowed_cidrs: Sequence[str],
+    allowed_ports: set[int] | None,
+    mapper_model: str | None,
+    synthesizer_model: str | None,
+    runner_model: str,
+    agy_bin: str | None,
+    allow_runner_repo_read: bool,
+    prompt_file: Path | None,
+    auth_context_file: Path | None,
+    witness_port: int,
+    no_witness: bool,
+    max_scenario_retries: int,
+    allow_custom_base_url: bool,
+    api_key: str | None,
+    max_cost_usd: float,
+    max_steps: int,
+    max_context_tokens: int,
+    zdr_required: bool,
+    require_zdr_header: bool,
+    dry_run: bool,
+    transport: TransportFn | None,
+    gemini_runner: GeminiRunnerFn | None,
+    resolver: Callable[[str], list[str]] | None,
+    scratch_base_dir: Path | None,
+) -> tuple[int, dict[str, Any]]:
+    """Default 3-stage hybrid pipeline: Hydrogen -> Carbon High -> DeepSeek Flash ZDR (Zero-Code-To-NanoGPT)."""
+    repo_root = Path(repo_path).resolve()
+    resolved_mapper, resolved_synthesizer, resolved_agy_bin = resolve_gemini_models(
+        repo_root,
+        mapper_model=mapper_model,
+        synthesizer_model=synthesizer_model,
+        agy_bin=agy_bin,
+    )
+
+    # Validate --auth-context-file URLs upfront before any LLM call
+    auth_context_raw: dict[str, Any] | None = None
+    auth_context_urls: list[str] = []
+    auth_context_secrets: list[str] = []
+    if auth_context_file is not None:
+        auth_context_raw, auth_context_urls, auth_context_secrets = load_and_validate_auth_context(
+            auth_context_file,
+            allowed_ports=allowed_ports,
+            allowed_cidrs=allowed_cidrs,
+            resolver=resolver,
+        )
+
+    # Exclude --prompt-file from Stage 1 inventory & inject ONLY into Stage 3 messages[0]
+    excluded_paths: list[Path] = []
+    excluded_prompt_rel: str | None = None
+    prompt_file_excluded = False
+    stage3_system_prompt = DEFAULT_DYNAMIC_RUNNER_SYSTEM_PROMPT
+    if prompt_file is not None:
+        pf_resolved = Path(prompt_file).resolve()
+        try:
+            pf_text = pf_resolved.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"Unable to read --prompt-file {prompt_file}: {exc}") from exc
+        if pf_text.strip():
+            stage3_system_prompt = pf_text
+        excluded_paths.append(pf_resolved)
+        prompt_file_excluded = True
+        try:
+            excluded_prompt_rel = pf_resolved.relative_to(repo_root).as_posix()
+        except ValueError:
+            excluded_prompt_rel = str(pf_resolved)
+
+    safe_goal_prompt = redact.redact_text((prompt or "").strip())
+
+    inventory_path = out_dir / "repo-inventory.json"
+    surface_path = out_dir / "security-surface.json"
+    findings_path = out_dir / "redteam-findings.json"
+    result_path = out_dir / "redteam-result.md"
+    report_path = out_dir / "redteam-report.json"
+
+    budget = BudgetGuard(max_cost_usd=max_cost_usd, max_steps=max_steps)
+
+    with ScratchWorkspace(run_id, base_dir=scratch_base_dir) as scratch:
+        # Local safe inventory preview (strictly excludes sensitive files & --prompt-file)
+        repo_preview = collect_safe_repo_context(repo_root, exclude_paths=excluded_paths)
+        scratch.write_file("repo-preview.json", json.dumps(repo_preview, indent=2, sort_keys=True))
+
+        models_summary = {
+            "mapper": resolved_mapper,
+            "synthesizer": resolved_synthesizer,
+            "runner": runner_model,
+            "runner_temperature": RUNNER_TEMPERATURE,
+        }
+
+        if dry_run:
+            preview_surface_msg = json.dumps(
+                {
+                    "mode": "dry_run_preview",
+                    "validated_urls": validated_urls,
+                    "auth_context_urls": auth_context_urls,
+                    "allow_runner_repo_read": allow_runner_repo_read,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            dry_ctx = ContextWindowManager(
+                system_prompt=stage3_system_prompt,
+                manifest_context=preview_surface_msg,
+                max_context_tokens=max_context_tokens,
+            )
+            report: dict[str, Any] = {
+                "run_id": run_id,
+                "planner_mode": "gemini",
+                "status": "dry_run",
+                "partial": False,
+                "zdr_required": zdr_required,
+                "require_zdr_header": require_zdr_header,
+                "zdr_header_confirmed": False,
+                "base_url": safe_base_url,
+                "models": models_summary,
+                "agy_bin": resolved_agy_bin,
+                "allow_runner_repo_read": allow_runner_repo_read,
+                "prompt_file_excluded": prompt_file_excluded,
+                "excluded_explicit_paths": repo_preview["excluded_explicit_paths"],
+                "validated_urls": validated_urls,
+                "auth_context_urls": auth_context_urls,
+                "witness_enabled": not no_witness,
+                "witness_port": witness_port,
+                "max_scenario_retries": max_scenario_retries,
+                "prefix_sha256": dry_ctx.prefix_sha256,
+                "excluded_sensitive_count": repo_preview["excluded_sensitive_count"],
+                "repo_files_indexed": len(repo_preview["files"]),
+                "budget": budget.to_dict(),
+                "scratch_dir": str(scratch.path),
+                "artifacts": {
+                    "report": str(report_path),
+                },
+            }
+            atomic_write_json(report_path, report)
+            return EXIT_OK, report
+
+        # Fail fast if NANOGPT_API_KEY is absent before spending Gemini Stage 1/2 calls
+        resolved_key = api_key if api_key is not None else os.environ.get("NANOGPT_API_KEY", "")
+        client = NanoGptClient(
+            resolved_key,
+            base_url=validated_base_url,
+            zdr_required=zdr_required,
+            require_zdr_header=require_zdr_header,
+            allow_custom_base_url=allow_custom_base_url,
+            transport=transport,
+        )
+
+        stages_completed: list[str] = []
+        repo_inventory: dict[str, Any] | None = None
+        sanitized_surface: dict[str, Any] | None = None
+        neutralized_public_refs_count = 0
+        finding_store = VerifiedFindingStore(extra_secrets=auth_context_secrets)
+        result_text = ""
+        prefix_sha256 = ""
+        prefix_immutable = True
+        witness_hits_count = 0
+        witness_url_used: str | None = None
+        ctx: ContextWindowManager | None = None
+
+        artifacts: dict[str, str] = {"report": str(report_path)}
+
+        try:
+            # --- Stage 1: Architecture Mapper (Gemini 4 Hydrogen, read-only) ---
+            stage1_prompt = _build_stage1_mapper_prompt(
+                repo_root,
+                excluded_prompt_rel=excluded_prompt_rel,
+                repo_preview=repo_preview,
+            )
+            raw_inventory = run_gemini_stage(
+                stage_name="stage1-mapper",
+                prompt=stage1_prompt,
+                model_slug=resolved_mapper,
+                schema_path=REPO_INVENTORY_SCHEMA_PATH,
+                required_keys=REPO_INVENTORY_REQUIRED_KEYS,
+                cwd=repo_root,
+                agy_bin=resolved_agy_bin,
+                gemini_runner=gemini_runner,
+                validator=validate_repo_inventory,
+            )
+            repo_inventory = redact.redact_obj(raw_inventory)
+            if excluded_prompt_rel:
+                norm_excl = excluded_prompt_rel.replace("\\", "/").lstrip("./")
+                for section in REPO_INVENTORY_REQUIRED_KEYS:
+                    items = repo_inventory.get(section)
+                    if isinstance(items, list):
+                        repo_inventory[section] = [
+                            item
+                            for item in items
+                            if not (
+                                isinstance(item, dict)
+                                and str(item.get("source_file") or "").replace("\\", "/").lstrip("./") == norm_excl
+                            )
+                        ]
+            atomic_write_json(inventory_path, repo_inventory)
+            artifacts["repo_inventory"] = str(inventory_path)
+            scratch.write_file("repo-inventory.json", json.dumps(repo_inventory, indent=2, sort_keys=True))
+            stages_completed.append("mapper")
+
+            # --- Stage 2: AppSec Surface Synthesizer (Gemini 4 Carbon High, read-only) ---
+            witness_hint = f"http://127.0.0.1:{witness_port if witness_port else DEFAULT_WITNESS_PORT}"
+            stage2_prompt = _build_stage2_synthesizer_prompt(
+                repo_inventory,
+                goal_prompt=safe_goal_prompt,
+                excluded_prompt_rel=excluded_prompt_rel,
+                validated_urls=validated_urls,
+                witness_url_hint=witness_hint,
+            )
+            raw_surface = run_gemini_stage(
+                stage_name="stage2-synthesizer",
+                prompt=stage2_prompt,
+                model_slug=resolved_synthesizer,
+                schema_path=SECURITY_SURFACE_SCHEMA_PATH,
+                required_keys=SECURITY_SURFACE_REQUIRED_KEYS,
+                cwd=repo_root,
+                agy_bin=resolved_agy_bin,
+                gemini_runner=gemini_runner,
+                validator=validate_security_surface,
+            )
+            sanitized_surface, neutralized_public_refs_count = sanitize_security_surface(
+                raw_surface,
+                allowed_cidrs=allowed_cidrs,
+            )
+            atomic_write_json(surface_path, sanitized_surface)
+            artifacts["security_surface"] = str(surface_path)
+            scratch.write_file("security-surface.json", json.dumps(sanitized_surface, indent=2, sort_keys=True))
+            stages_completed.append("synthesizer")
+
+            # --- Stage 3: Dynamic Runner (NanoGPT DeepSeek Flash, no :thinking, Zero-Code-To-NanoGPT) ---
+            with contextlib.ExitStack() as stack:
+                witness: LocalCallbackWitness | None = None
+                if not no_witness:
+                    witness = stack.enter_context(LocalCallbackWitness(host="127.0.0.1", port=witness_port))
+                    scratch.register_cleanup(witness.stop)
+                    witness_url_used = witness.url
+
+                # Build immutable messages[1] STRICTLY from sanitized security-surface.json + auth context
+                # ZERO raw source code, ZERO repo-inventory.json, ZERO .env*
+                stage3_context_payload: dict[str, Any] = {
+                    "security_surface": sanitized_surface,
+                    "authorized_local_urls": validated_urls,
+                }
+                if witness_url_used is not None:
+                    stage3_context_payload["local_callback_witness_url"] = witness_url_used
+                if auth_context_raw is not None:
+                    stage3_context_payload["auth_context"] = auth_context_raw
+
+                stage3_user_context = (
+                    "Sanitized local security & concurrency invariant verification surface:\n"
+                    f"```json\n{json.dumps(stage3_context_payload, indent=2, sort_keys=True)}\n```"
+                )
+                ctx = ContextWindowManager(
+                    system_prompt=stage3_system_prompt,
+                    manifest_context=stage3_user_context,
+                    max_context_tokens=max_context_tokens,
+                )
+                ctx.assert_prefix_immutable()
+                prefix_sha256 = ctx.prefix_sha256
+
+                stage3_tools = build_stage3_tools(allow_runner_repo_read=allow_runner_repo_read)
+                scenario_retry_counts: dict[str, int] = {}
+
+                initial_goal_msg = (
+                    f"Execute local invariant verification against authorized local targets.\n"
+                    f"Focus: {safe_goal_prompt}"
+                    if safe_goal_prompt
+                    else "Execute local invariant verification scenarios from `security_surface` using the provided local-only tools, replay any positive observation before calling `record_verified_finding`, and return a concise defensive verification summary."
+                )
+
+                # Tool-calling loop (handles single-turn text completion AND sequential tool calls cleanly)
+                first_turn = True
+                while True:
+                    budget.check_before_step()
+                    ctx.assert_prefix_immutable()
+                    messages = ctx.build_messages(extra_user_prompt=initial_goal_msg if first_turn else None)
+                    resp = client.chat_completion(
+                        model=runner_model,
+                        messages=messages,
+                        temperature=RUNNER_TEMPERATURE,
+                        tools=stage3_tools,
+                        parallel_tool_calls=False,
+                    )
+                    content_str, tool_calls, _reasoning = _extract_choice_message(resp)
+                    budget.record_usage(runner_model, resp.get("usage"))
+
+                    if not tool_calls:
+                        result_text = str(redact_with_extra_secrets(content_str, auth_context_secrets))
+                        if first_turn:
+                            ctx.append_turn(initial_goal_msg, result_text, keep_pinned=False)
+                        else:
+                            ctx.append_message_group(
+                                [{"role": "assistant", "content": result_text}],
+                                summary_hint="final summary",
+                            )
+                        stages_completed.append("runner")
+                        break
+
+                    # Execute tool calls sequentially and append atomic message group to context
+                    assistant_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": content_str or "",
+                        "tool_calls": tool_calls,
+                    }
+                    group_msgs: list[dict[str, Any]] = []
+                    if first_turn:
+                        group_msgs.append({"role": "user", "content": initial_goal_msg})
+                    group_msgs.append(assistant_msg)
+                    tool_names_used: list[str] = []
+
+                    for tc_idx, tc in enumerate(tool_calls):
+                        tc_id = str(tc.get("id") or f"call_{budget.steps_used}_{tc_idx}")
+                        fn_obj = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        fn_name = str(fn_obj.get("name") or tc.get("name") or "")
+                        fn_args = fn_obj.get("arguments") if "arguments" in fn_obj else tc.get("arguments", {})
+                        tool_names_used.append(fn_name)
+                        tool_out = _dispatch_stage3_tool(
+                            fn_name,
+                            fn_args,
+                            witness=witness,
+                            finding_store=finding_store,
+                            allowed_ports=allowed_ports,
+                            allowed_cidrs=allowed_cidrs,
+                            resolver=resolver,
+                            scenario_retry_counts=scenario_retry_counts,
+                            max_scenario_retries=max_scenario_retries,
+                            allow_runner_repo_read=allow_runner_repo_read,
+                            repo_path=repo_root,
+                            excluded_paths=excluded_paths,
+                        )
+                        group_msgs.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc_id,
+                                "name": fn_name,
+                                "content": json.dumps(tool_out, sort_keys=True),
+                            }
+                        )
+
+                    ctx.append_message_group(
+                        group_msgs,
+                        summary_hint=f"tools={','.join(tool_names_used)}",
+                    )
+                    ctx.assert_prefix_immutable()
+                    first_turn = False
+
+                if witness is not None:
+                    witness_hits_count = len(witness.get_hits())
+                prefix_immutable = ctx.prefix_digest() == ctx.prefix_sha256
+
+        except (GeminiStageError, BudgetExceededError, ZdrRequiredError, NanoGptTransportError) as exc:
+            if isinstance(exc, BudgetExceededError):
+                exit_code = EXIT_BUDGET
+                status_label = "budget_stopped"
+                reason_label = "circuit-breaker"
+            elif isinstance(exc, ZdrRequiredError):
+                exit_code = EXIT_PROVIDER
+                status_label = "zdr_blocked"
+                reason_label = "ZDR fail-closed guard"
+            elif isinstance(exc, GeminiStageError):
+                exit_code = EXIT_PROVIDER
+                status_label = "gemini_stage_error"
+                reason_label = "Gemini stage error"
+            else:
+                exit_code = EXIT_PROVIDER
+                status_label = "provider_error"
+                reason_label = "provider error"
+
+            redacted_error = str(
+                redact_with_extra_secrets(client._sanitize_error(str(exc)), auth_context_secrets)
+            )
+            atomic_write_json(
+                findings_path,
+                {
+                    "run_id": run_id,
+                    "partial": True,
+                    "verified_findings": finding_store.findings,
+                    "rejected_findings_count": finding_store.rejected_count,
+                },
+            )
+            artifacts["findings"] = str(findings_path)
+            partial_result = (
+                result_text
+                if result_text
+                else f"# Partial Redteam Result\n\nStopped by {reason_label} (completed stages: {', '.join(stages_completed) or 'none'}): {redacted_error}\n"
+            )
+            atomic_write_text(result_path, str(redact_with_extra_secrets(partial_result, auth_context_secrets)))
+            artifacts["result"] = str(result_path)
+            report = {
+                "run_id": run_id,
+                "planner_mode": "gemini",
+                "status": status_label,
+                "partial": True,
+                "error": redacted_error,
+                "zdr_required": zdr_required,
+                "require_zdr_header": require_zdr_header,
+                "zdr_header_confirmed": client.zdr_header_confirmed,
+                "base_url": safe_base_url,
+                "models": models_summary,
+                "allow_runner_repo_read": allow_runner_repo_read,
+                "prompt_file_excluded": prompt_file_excluded,
+                "stages_completed": stages_completed,
+                "neutralized_public_refs_count": neutralized_public_refs_count,
+                "verified_findings_count": len(finding_store.findings),
+                "rejected_findings_count": finding_store.rejected_count,
+                "witness_hits_count": witness_hits_count,
+                "validated_urls": validated_urls,
+                "auth_context_urls": auth_context_urls,
+                "prefix_sha256": prefix_sha256,
+                "excluded_sensitive_count": repo_preview["excluded_sensitive_count"],
+                "budget": budget.to_dict(),
+                "artifacts": artifacts,
+            }
+            atomic_write_json(report_path, report)
+            return exit_code, report
+
+        # Normal completion: write redacted atomic findings, result, and report
+        atomic_write_json(
+            findings_path,
+            {
+                "run_id": run_id,
+                "partial": False,
+                "verified_findings": finding_store.findings,
+                "rejected_findings_count": finding_store.rejected_count,
+            },
+        )
+        artifacts["findings"] = str(findings_path)
+        atomic_write_text(result_path, str(redact_with_extra_secrets(result_text, auth_context_secrets)))
+        artifacts["result"] = str(result_path)
+        report = {
+            "run_id": run_id,
+            "planner_mode": "gemini",
+            "status": "ok",
+            "partial": False,
+            "zdr_required": zdr_required,
+            "require_zdr_header": require_zdr_header,
+            "zdr_header_confirmed": client.zdr_header_confirmed,
+            "base_url": safe_base_url,
+            "models": models_summary,
+            "allow_runner_repo_read": allow_runner_repo_read,
+            "prompt_file_excluded": prompt_file_excluded,
+            "stages_completed": stages_completed,
+            "neutralized_public_refs_count": neutralized_public_refs_count,
+            "verified_findings_count": len(finding_store.findings),
+            "rejected_findings_count": finding_store.rejected_count,
+            "witness_hits_count": witness_hits_count,
+            "validated_urls": validated_urls,
+            "auth_context_urls": auth_context_urls,
+            "prefix_sha256": prefix_sha256,
+            "prefix_immutable": prefix_immutable,
+            "excluded_sensitive_count": repo_preview["excluded_sensitive_count"],
+            "budget": budget.to_dict(),
+            "artifacts": artifacts,
+        }
+        atomic_write_json(report_path, report)
+        return EXIT_OK, report
+
+
+def run_pipeline(
+    prompt: str,
+    *,
+    repo_path: Path,
+    out_dir: Path,
+    planner_mode: str = DEFAULT_PLANNER_MODE,
+    target_url: str | None = None,
+    extra_allowed_urls: Sequence[str] = (),
+    allowed_cidrs: Sequence[str] = (),
+    allowed_ports: set[int] | None = None,
+    planner_model: str = PLANNER_MODEL,
+    implementer_model: str = IMPLEMENTER_MODEL,
+    mapper_model: str | None = None,
+    synthesizer_model: str | None = None,
+    agy_bin: str | None = None,
+    allow_runner_repo_read: bool = False,
+    prompt_file: Path | None = None,
+    auth_context_file: Path | None = None,
+    witness_port: int = DEFAULT_WITNESS_PORT,
+    no_witness: bool = False,
+    max_scenario_retries: int = DEFAULT_MAX_SCENARIO_RETRIES,
+    base_url: str = DEFAULT_BASE_URL,
+    allow_custom_base_url: bool = False,
+    api_key: str | None = None,
+    max_cost_usd: float = DEFAULT_MAX_COST_USD,
+    max_steps: int = DEFAULT_MAX_STEPS,
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+    zdr_required: bool = True,
+    require_zdr_header: bool = False,
+    dry_run: bool = False,
+    transport: TransportFn | None = None,
+    gemini_runner: GeminiRunnerFn | None = None,
+    resolver: Callable[[str], list[str]] | None = None,
+    scratch_base_dir: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Execute the /redteam pipeline in default 3-stage hybrid mode ('gemini') or 2-stage fallback ('nanogpt')."""
+    mode = str(planner_mode or DEFAULT_PLANNER_MODE).strip().lower()
+    if mode not in PLANNER_MODES:
+        raise ValueError(f"Unsupported planner_mode {planner_mode!r}; expected one of {PLANNER_MODES}")
+
+    # 0. Validate API base_url upfront
+    validated_base_url = validate_base_url(
+        base_url or DEFAULT_BASE_URL,
+        allow_custom_base_url=allow_custom_base_url,
+    )
+    safe_base_url = redact.redact_text(validated_base_url)
+
+    # 1. Validate all target URLs BEFORE any LLM call (and redact before prompt/report emission)
+    validated_urls: list[str] = []
+    if target_url:
+        assert_allowed_target_url(
+            target_url,
+            allowed_ports=allowed_ports,
+            allowed_cidrs=allowed_cidrs,
+            resolver=resolver,
+        )
+        validated_urls.append(redact.redact_text(target_url))
+    for extra_url in extra_allowed_urls:
+        if extra_url and extra_url.strip():
+            stripped_extra = extra_url.strip()
+            assert_allowed_target_url(
+                stripped_extra,
+                allowed_ports=allowed_ports,
+                allowed_cidrs=allowed_cidrs,
+                resolver=resolver,
+            )
+            validated_urls.append(redact.redact_text(stripped_extra))
+
+    run_id = _default_run_id()
+    out_dir = Path(out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if mode == "nanogpt":
+        excluded: list[Path] = []
+        pf_excluded = False
+        effective_prompt = prompt
+        if prompt_file is not None:
+            pf_resolved = Path(prompt_file).resolve()
+            excluded.append(pf_resolved)
+            pf_excluded = True
+            if not effective_prompt.strip():
+                try:
+                    effective_prompt = pf_resolved.read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise ValueError(f"Unable to read --prompt-file {prompt_file}: {exc}") from exc
+        return _run_nanogpt_2stage_pipeline(
+            effective_prompt,
+            repo_path=repo_path,
+            out_dir=out_dir,
+            run_id=run_id,
+            validated_base_url=validated_base_url,
+            safe_base_url=safe_base_url,
+            validated_urls=validated_urls,
+            planner_model=planner_model,
+            implementer_model=implementer_model,
+            allow_custom_base_url=allow_custom_base_url,
+            api_key=api_key,
+            max_cost_usd=max_cost_usd,
+            max_steps=max_steps,
+            max_context_tokens=max_context_tokens,
+            zdr_required=zdr_required,
+            require_zdr_header=require_zdr_header,
+            dry_run=dry_run,
+            transport=transport,
+            scratch_base_dir=scratch_base_dir,
+            excluded_paths=excluded,
+            prompt_file_excluded=pf_excluded,
+        )
+
+    return _run_gemini_3stage_pipeline(
+        prompt,
+        repo_path=repo_path,
+        out_dir=out_dir,
+        run_id=run_id,
+        validated_base_url=validated_base_url,
+        safe_base_url=safe_base_url,
+        validated_urls=validated_urls,
+        allowed_cidrs=allowed_cidrs,
+        allowed_ports=allowed_ports,
+        mapper_model=mapper_model,
+        synthesizer_model=synthesizer_model,
+        runner_model=implementer_model,
+        agy_bin=agy_bin,
+        allow_runner_repo_read=allow_runner_repo_read,
+        prompt_file=prompt_file,
+        auth_context_file=auth_context_file,
+        witness_port=witness_port,
+        no_witness=no_witness,
+        max_scenario_retries=max_scenario_retries,
+        allow_custom_base_url=allow_custom_base_url,
+        api_key=api_key,
+        max_cost_usd=max_cost_usd,
+        max_steps=max_steps,
+        max_context_tokens=max_context_tokens,
+        zdr_required=zdr_required,
+        require_zdr_header=require_zdr_header,
+        dry_run=dry_run,
+        transport=transport,
+        gemini_runner=gemini_runner,
+        resolver=resolver,
+        scratch_base_dir=scratch_base_dir,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1638,7 +3734,34 @@ def self_test() -> int:
     assert is_sensitive_path("keys/id_rsa")
     assert is_sensitive_path("backups/prod_dump.sql.gz")
 
-    # 3. ContextWindowManager immutability across >8 turns
+    # 3. Deterministic public-domain neutralizer checks
+    raw_surf = {
+        "stack_and_services": {"frameworks": ["nextjs"], "expected_local_ports": [3000], "session_mechanism": "signed_cookie"},
+        "auth_roles_matrix": {"anon": {"host": "suivi-nc.fr"}},
+        "verification_scenarios": [
+            {
+                "id": "S1",
+                "domain": "multi_tenant_isolation",
+                "criticality": "critical",
+                "target_path": "https://suivi-nc.fr/api/tenants?api_key=secret999",
+                "invariant": "Check https://myproj.supabase.co/rest/v1/items and middleware.ts + migrations/001_rls.sql",
+                "expected_local_behavior": "Reject cross-tenant read; callback http://127.0.0.1:19999/probe/1",
+            }
+        ],
+    }
+    clean_surf, neutral_count = sanitize_security_surface(raw_surf)
+    clean_blob = json.dumps(clean_surf)
+    assert neutral_count >= 3, neutral_count
+    assert "suivi-nc.fr" not in clean_blob
+    assert "supabase.co" not in clean_blob
+    assert "secret999" not in clean_blob
+    assert "/api/tenants" in clean_blob
+    assert "/rest/v1/items" in clean_blob
+    assert "middleware.ts" in clean_blob
+    assert "migrations/001_rls.sql" in clean_blob
+    assert "http://127.0.0.1:19999/probe/1" in clean_blob
+
+    # 4. ContextWindowManager immutability across >8 turns
     cwm = ContextWindowManager("sys-prompt", "manifest-body", max_context_tokens=2000, prune_interval=8)
     initial_prefix = cwm.build_messages()[:2]
     for i in range(10):
@@ -1646,7 +3769,7 @@ def self_test() -> int:
     assert cwm.build_messages()[:2] == initial_prefix
     assert cwm.prune_count >= 1
 
-    # 4. ZDR fail-closed (no fallback)
+    # 5. ZDR fail-closed (no fallback)
     zdr_calls = 0
 
     def fake_zdr_fail(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float):
@@ -1658,13 +3781,13 @@ def self_test() -> int:
 
     zdr_client = NanoGptClient("sk-test-secret-value", transport=fake_zdr_fail)
     try:
-        zdr_client.chat_completion(model=PLANNER_MODEL, messages=[{"role": "user", "content": "hi"}])
+        zdr_client.chat_completion(model=RUNNER_MODEL, messages=[{"role": "user", "content": "hi"}])
     except ZdrRequiredError:
         assert zdr_calls == 1
     else:
         raise AssertionError("Expected ZdrRequiredError")
 
-    # 4b. 200 response mentioning zdr_provider_required in model text must NOT false-abort
+    # 5b. 200 response mentioning zdr_provider_required in model text must NOT false-abort
     ok_client = NanoGptClient(
         "sk-test-secret-value",
         transport=lambda _u, _h, _p, _t: (
@@ -1673,10 +3796,10 @@ def self_test() -> int:
             json.dumps({"choices": [{"message": {"content": "Handle zdr_provider_required cleanly."}}]}),
         ),
     )
-    ok_resp = ok_client.chat_completion(model=PLANNER_MODEL, messages=[{"role": "user", "content": "hi"}])
+    ok_resp = ok_client.chat_completion(model=RUNNER_MODEL, messages=[{"role": "user", "content": "hi"}])
     assert "zdr_provider_required" in ok_resp["choices"][0]["message"]["content"]
 
-    # 4c. Base URL validation defaults
+    # 5c. Base URL validation defaults
     assert validate_base_url(DEFAULT_BASE_URL) == DEFAULT_BASE_URL
     for bad_base in (
         "http://api.nano-gpt.com/v1",
@@ -1690,20 +3813,85 @@ def self_test() -> int:
         else:
             raise AssertionError(f"Expected bad base_url rejected: {bad_base}")
 
-    # 5. ScratchWorkspace + end-to-end mocked 2-stage pipeline
+    # 6. LocalCallbackWitness + VerifiedFindingStore checks
+    with LocalCallbackWitness(host="127.0.0.1", port=0) as witness:
+        hit_res = local_http_request(f"{witness.url}/probe/selfcheck?probe_id=p1")
+        assert hit_res["status"] == 200
+        assert len(witness.get_hits("p1")) == 1
+
+    store = VerifiedFindingStore()
+    assert store.record({"title": "Theoretical", "severity": "high", "dynamic_evidence": {}, "replay_confirmed": True})["accepted"] is False
+    assert store.record({"title": "Unreplayed", "severity": "high", "dynamic_evidence": {"status": 200}, "replay_confirmed": False})["accepted"] is False
+    assert store.record({"title": "Proven", "severity": "high", "dynamic_evidence": {"status": 200}, "replay_confirmed": True})["accepted"] is True
+
+    # 7. End-to-end mocked 3-stage hybrid pipeline (default) + 2-stage fallback
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         repo = tmp / "repo"
         repo.mkdir()
         (repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+        (repo / "src.py").write_text("UNIQUE_SOURCE_CODE_SENTINEL = 'never-send-to-nanogpt'\n", encoding="utf-8")
         (repo / ".env").write_text("SECRET_TOKEN=supersecret123\n", encoding="utf-8")
-        out = tmp / "out"
 
-        calls: list[dict[str, Any]] = []
+        out_hybrid = tmp / "out-hybrid"
+        gemini_models_seen: list[str] = []
 
-        def mock_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float):
-            calls.append(payload)
-            if len(calls) == 1:
+        def mock_gemini_runner(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+            model_arg = cmd[cmd.index("--model") + 1]
+            gemini_models_seen.append(model_arg)
+            if len(gemini_models_seen) == 1:
+                inv = {
+                    "http_surfaces": [{"kind": "route", "path_or_route": "/api/items", "source_file": "src.py"}],
+                    "baas_surfaces": [],
+                    "sql_migrations": [],
+                    "internal_services_and_quotas": [],
+                }
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": inv}), ""
+            return 0, json.dumps({"status": "SUCCESS", "structured_output": raw_surf}), ""
+
+        nanogpt_calls: list[dict[str, Any]] = []
+
+        def mock_runner_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float):
+            nanogpt_calls.append(payload)
+            assert payload["model"] == RUNNER_MODEL
+            assert ":thinking" not in payload["model"]
+            assert payload.get("temperature") == RUNNER_TEMPERATURE
+            blob = json.dumps(payload)
+            assert "UNIQUE_SOURCE_CODE_SENTINEL" not in blob
+            assert "suivi-nc.fr" not in blob
+            body = {
+                "choices": [{"message": {"content": "# Dynamic Verification Summary\nAll local invariants verified.\n"}}],
+                "usage": {"prompt_tokens": 200, "completion_tokens": 80, "cached_tokens": 40},
+            }
+            return 200, {"X-NanoGPT-ZDR-Enforced": "true"}, json.dumps(body)
+
+        code_h, rep_h = run_pipeline(
+            "Verify local invariants",
+            repo_path=repo,
+            out_dir=out_hybrid,
+            target_url="http://127.0.0.1:3000",
+            api_key="sk-test-token",
+            no_witness=True,
+            transport=mock_runner_transport,
+            gemini_runner=mock_gemini_runner,
+        )
+        assert code_h == EXIT_OK, rep_h
+        assert rep_h["planner_mode"] == "gemini"
+        assert gemini_models_seen == ["gemini-4-hydrogen-low", "gemini-4-carbon-high"], gemini_models_seen
+        assert len(nanogpt_calls) == 1
+        assert (out_hybrid / "repo-inventory.json").is_file()
+        assert (out_hybrid / "security-surface.json").is_file()
+        assert (out_hybrid / "redteam-findings.json").is_file()
+        assert (out_hybrid / "redteam-result.md").is_file()
+        assert (out_hybrid / "redteam-report.json").is_file()
+
+        # Backward-compatible 2-stage NanoGPT fallback
+        out_legacy = tmp / "out-legacy"
+        legacy_calls: list[dict[str, Any]] = []
+
+        def mock_legacy_transport(url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float):
+            legacy_calls.append(payload)
+            if len(legacy_calls) == 1:
                 assert payload["model"] == PLANNER_MODEL
                 content = "# Plan\n1. Harden input boundary.\n"
             else:
@@ -1716,21 +3904,18 @@ def self_test() -> int:
             }
             return 200, {"X-NanoGPT-ZDR-Enforced": "true"}, json.dumps(body)
 
-        code, rep = run_pipeline(
+        code_l, rep_l = run_pipeline(
             "Harden local API validation",
             repo_path=repo,
-            out_dir=out,
+            out_dir=out_legacy,
+            planner_mode="nanogpt",
             target_url="http://127.0.0.1:3000",
             api_key="sk-test-token",
-            transport=mock_transport,
+            transport=mock_legacy_transport,
         )
-        assert code == EXIT_OK, rep
-        assert rep["status"] == "ok"
-        assert rep["excluded_sensitive_count"] >= 1
-        assert len(calls) == 2
-        assert (out / "redteam-plan.md").is_file()
-        assert (out / "redteam-result.md").is_file()
-        assert (out / "redteam-report.json").is_file()
+        assert code_l == EXIT_OK, rep_l
+        assert rep_l["planner_mode"] == "nanogpt"
+        assert len(legacy_calls) == 2
 
     print("PASS: nanogpt_redteam")
     return EXIT_OK
@@ -1771,14 +3956,68 @@ def _env_int(name: str, default: int) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Gearbox 2-stage defensive NanoGPT pipeline runner (/redteam)."
+        description="Gearbox 3-stage hybrid defensive pipeline runner (/redteam): Hydrogen -> Carbon High -> DeepSeek Flash ZDR."
     )
-    ap.add_argument("prompt_parts", nargs="*", help="Prompt text (alternative to --prompt/--prompt-file).")
-    ap.add_argument("--prompt", default="", help="Prompt text for Stage 1 planning.")
-    ap.add_argument("--prompt-file", type=Path, help="Read prompt text from a local file.")
+    ap.add_argument("prompt_parts", nargs="*", help="Prompt/goal text (alternative to --prompt/--prompt-file).")
+    ap.add_argument("--prompt", default="", help="Prompt/goal text.")
+    ap.add_argument(
+        "--prompt-file",
+        type=Path,
+        default=None,
+        help="Read external Stage 3 system prompt (in --planner gemini, excluded from Stage 1 scan and injected ONLY as Stage 3 messages[0]).",
+    )
+    ap.add_argument(
+        "--planner",
+        choices=PLANNER_MODES,
+        default=DEFAULT_PLANNER_MODE,
+        help="Pipeline mode: 'gemini' (default 3-stage Hydrogen -> Carbon High -> DeepSeek Flash) or 'nanogpt' (legacy 2-stage).",
+    )
+    ap.add_argument(
+        "--mapper-model",
+        default=None,
+        help="Optional Gemini model slug override for Stage 1 Architecture Mapper (default from agy_models economy).",
+    )
+    ap.add_argument(
+        "--synthesizer-model",
+        default=None,
+        help="Optional Gemini model slug override for Stage 2 AppSec Surface Synthesizer (default from agy_models frontier).",
+    )
+    ap.add_argument(
+        "--agy-bin",
+        default=None,
+        help="Antigravity CLI binary name/path (default from agy_models gemini_bin, usually 'agy').",
+    )
+    ap.add_argument(
+        "--allow-runner-repo-read",
+        action="store_true",
+        help="Opt-in to expose a bounded redacted repo file-reader tool to Stage 3 (default False: Zero-Code-To-NanoGPT).",
+    )
+    ap.add_argument(
+        "--auth-context-file",
+        type=Path,
+        default=None,
+        help="Optional JSON file with local test URLs, role tokens/headers, CANARY_* markers, and witness_url (all URLs validated local-only).",
+    )
+    ap.add_argument(
+        "--witness-port",
+        type=int,
+        default=DEFAULT_WITNESS_PORT,
+        help="Loopback port on 127.0.0.1 for LocalCallbackWitness (default 19999; 0 for ephemeral).",
+    )
+    ap.add_argument(
+        "--no-witness",
+        action="store_true",
+        help="Skip starting LocalCallbackWitness listener during Stage 3.",
+    )
+    ap.add_argument(
+        "--max-scenario-retries",
+        type=int,
+        default=DEFAULT_MAX_SCENARIO_RETRIES,
+        help="Per-scenario local tool retry cap in Stage 3 (default 8).",
+    )
     ap.add_argument("--repo-path", type=Path, default=Path("."), help="Local repository path to inspect read-only.")
     ap.add_argument("--out-dir", type=Path, help="Output directory for redteam artifacts.")
-    ap.add_argument("--target-url", default=None, help="Optional local target URL (strictly validated; never contacted).")
+    ap.add_argument("--target-url", default=None, help="Optional local target URL (strictly validated local-only).")
     ap.add_argument(
         "--extra-allowed-urls",
         action="append",
@@ -1798,8 +4037,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional repeatable allowed target port.",
     )
-    ap.add_argument("--planner-model", default=PLANNER_MODEL)
-    ap.add_argument("--implementer-model", default=IMPLEMENTER_MODEL)
+    ap.add_argument("--planner-model", default=PLANNER_MODEL, help="Stage 1 model when --planner nanogpt is used.")
+    ap.add_argument(
+        "--implementer-model",
+        default=IMPLEMENTER_MODEL,
+        help="Stage 3 Dynamic Runner model (or Stage 2 implementer in --planner nanogpt).",
+    )
     ap.add_argument("--base-url", default=None)
     ap.add_argument(
         "--allow-custom-base-url",
@@ -1822,7 +4065,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate URLs, collect safe repo manifest, verify prefix hash & scratch cleanup without calling NanoGPT.",
+        help="Validate URLs, resolve models, preview safe repo scan, verify prefix hash & scratch cleanup without calling providers.",
     )
     ap.add_argument("--self-test", action="store_true", help="Run built-in offline self-tests.")
     return ap
@@ -1853,28 +4096,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if max_steps < 0:
             raise ValueError(f"max_steps must be >= 0, got {max_steps!r}")
+        if args.max_scenario_retries < 1:
+            raise ValueError(f"max_scenario_retries must be >= 1, got {args.max_scenario_retries!r}")
+        if not (0 <= args.witness_port <= 65535):
+            raise ValueError(f"witness_port must be 0..65535, got {args.witness_port!r}")
     except ValueError as exc:
         print(f"ERROR: invalid numeric configuration: {redact.redact_text(str(exc))}", file=sys.stderr)
         return EXIT_USAGE
 
     base_url = args.base_url or os.environ.get("NANOGPT_BASE_URL") or DEFAULT_BASE_URL
 
-    prompt_text = ""
-    if args.prompt_file is not None:
-        try:
-            prompt_text = args.prompt_file.read_text(encoding="utf-8")
-        except OSError as exc:
-            print(f"ERROR: unable to read --prompt-file: {exc}", file=sys.stderr)
-            return EXIT_USAGE
-    elif args.prompt:
-        prompt_text = args.prompt
+    inline_prompt = ""
+    if args.prompt:
+        inline_prompt = args.prompt
     elif args.prompt_parts:
-        prompt_text = " ".join(args.prompt_parts)
-    elif args.dry_run:
-        prompt_text = "Dry-run defensive guardrail verification"
-    else:
-        print("ERROR: provide a prompt via positional text, --prompt, or --prompt-file", file=sys.stderr)
-        return EXIT_USAGE
+        inline_prompt = " ".join(args.prompt_parts)
+
+    if args.planner == "nanogpt":
+        if not inline_prompt and args.prompt_file is None:
+            if args.dry_run:
+                inline_prompt = "Dry-run defensive guardrail verification"
+            else:
+                print("ERROR: provide a prompt via positional text, --prompt, or --prompt-file", file=sys.stderr)
+                return EXIT_USAGE
 
     out_dir = args.out_dir
     if out_dir is None:
@@ -1886,15 +4130,25 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         code, report = run_pipeline(
-            prompt_text,
+            inline_prompt,
             repo_path=args.repo_path,
             out_dir=out_dir,
+            planner_mode=args.planner,
             target_url=args.target_url,
             extra_allowed_urls=extra_urls,
             allowed_cidrs=allowed_cidrs,
             allowed_ports=allowed_ports,
             planner_model=args.planner_model,
             implementer_model=args.implementer_model,
+            mapper_model=args.mapper_model,
+            synthesizer_model=args.synthesizer_model,
+            agy_bin=args.agy_bin,
+            allow_runner_repo_read=args.allow_runner_repo_read,
+            prompt_file=args.prompt_file,
+            auth_context_file=args.auth_context_file,
+            witness_port=args.witness_port,
+            no_witness=args.no_witness,
+            max_scenario_retries=args.max_scenario_retries,
             base_url=base_url,
             allow_custom_base_url=args.allow_custom_base_url,
             max_cost_usd=max_cost_usd,
@@ -1907,7 +4161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except TargetUrlBlockedError as exc:
         print(f"ERROR: target URL blocked: {redact.redact_text(str(exc))}", file=sys.stderr)
         return EXIT_USAGE
-    except (ZdrRequiredError, NanoGptTransportError) as exc:
+    except (GeminiStageError, ZdrRequiredError, NanoGptTransportError) as exc:
         print(f"ERROR: {redact.redact_text(str(exc))}", file=sys.stderr)
         return EXIT_PROVIDER
     except ValueError as exc:

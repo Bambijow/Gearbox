@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gearbox Redteam Local Security & Concurrency Invariant Surface",
+  "description": "Sanitized local-only security and concurrency invariant verification matrix emitted by Stage 2 (AppSec Surface Synthesizer) and normalized host-side before Stage 3.",
+  "type": "object",
+  "required": [
+    "stack_and_services",
+    "auth_roles_matrix",
+    "verification_scenarios"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "stack_and_services": {
+      "type": "object",
+      "required": [
+        "frameworks",
+        "expected_local_ports",
+        "session_mechanism"
+      ],
+      "properties": {
+        "frameworks": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "expected_local_ports": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          }
+        },
+        "internal_workers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "session_mechanism": {
+          "type": "string",
+          "minLength": 1
+        },
+        "proxy_headers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "auth_roles_matrix": {
+      "type": "object",
+      "description": "Expected access boundaries for local test personas.",
+      "properties": {
+        "tenant_a_admin": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "tenant_a_lowpriv": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "tenant_b_admin": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "anon": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "revoked_member": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
+    },
+    "verification_scenarios": {
+      "type": "array",
+      "description": "Ordered by criticality across all five defensive invariant domains.",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "domain",
+          "criticality",
+          "target_path",
+          "invariant",
+          "expected_local_behavior"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "domain": {
+            "type": "string",
+            "enum": [
+              "multi_tenant_isolation",
+              "concurrency_toctou",
+              "renderer_parser_isolation",
+              "session_state_integrity",
+              "relay_proxy_headers"
+            ]
+          },
+          "criticality": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "method": {
+            "type": "string"
+          },
+          "target_path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "invariant": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expected_local_behavior": {
+            "type": "string",
+            "minLength": 1
+          },
+          "verification_tool": {
+            "type": "string",
+            "enum": [
+              "local_http_request",
+              "local_parallel_requests",
+              "check_callback_witness"
+            ]
+          },
+          "source_refs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "notes": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}

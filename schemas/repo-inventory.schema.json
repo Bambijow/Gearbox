@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gearbox Redteam Repository Inventory",
+  "description": "Purely factual software-engineering architecture inventory emitted read-only by Stage 1 (Architecture Mapper).",
+  "type": "object",
+  "required": [
+    "http_surfaces",
+    "baas_surfaces",
+    "sql_migrations",
+    "internal_services_and_quotas"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "repo_name": {
+      "type": "string"
+    },
+    "detected_stack": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "http_surfaces": {
+      "type": "array",
+      "description": "HTTP routes, controllers, Server Actions, middlewares/proxies, and CSP/security header configs.",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "path_or_route",
+          "source_file"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "route",
+              "controller",
+              "server_action",
+              "middleware",
+              "proxy",
+              "header_config"
+            ]
+          },
+          "method": {
+            "type": "string"
+          },
+          "path_or_route": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_file": {
+            "type": "string",
+            "minLength": 1
+          },
+          "auth_guards": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "notes": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "baas_surfaces": {
+      "type": "array",
+      "description": "Client-exposed PostgREST tables/views, RPC functions, Storage buckets, and Auth endpoints.",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "table",
+              "view",
+              "rpc",
+              "storage_bucket",
+              "auth_endpoint",
+              "realtime_channel"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_file": {
+            "type": "string"
+          },
+          "exposure": {
+            "type": "string"
+          },
+          "notes": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "sql_migrations": {
+      "type": "array",
+      "description": "Critical SQL migration extracts covering RLS USING/WITH CHECK, triggers, SECURITY DEFINER, FOR UPDATE, and CHECK constraints.",
+      "items": {
+        "type": "object",
+        "required": [
+          "source_file",
+          "construct",
+          "summary"
+        ],
+        "properties": {
+          "source_file": {
+            "type": "string",
+            "minLength": 1
+          },
+          "construct": {
+            "type": "string",
+            "enum": [
+              "rls_policy",
+              "trigger",
+              "security_definer",
+              "for_update",
+              "check_constraint",
+              "grant_revoke",
+              "other"
+            ]
+          },
+          "object_name": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "sql_excerpt": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "internal_services_and_quotas": {
+      "type": "array",
+      "description": "HTML/PDF renderers, image processors, payment webhooks, email senders, and quota/plan config files.",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "name",
+          "source_file"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "html_pdf_renderer",
+              "image_processor",
+              "payment_webhook",
+              "email_sender",
+              "quota_plan_config",
+              "csv_parser_exporter",
+              "background_worker",
+              "other"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_file": {
+            "type": "string",
+            "minLength": 1
+          },
+          "limits_or_notes": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "excluded_files_note": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

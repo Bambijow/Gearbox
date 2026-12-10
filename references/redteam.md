@@ -1,65 +1,95 @@
 # Gearbox `/redteam` (`/gearbox:redteam`) Operational Reference
 
-`/redteam` runs a strictly defensive, local-first 2-stage NanoGPT pipeline backed by `scripts/nanogpt_redteam.py` (Python 3.12+ stdlib-only).
+`/redteam` runs a strictly defensive, local-first **3-stage hybrid pipeline** backed by `scripts/nanogpt_redteam.py` (Python 3.12+ stdlib-only) that keeps **100% of target repository source code out of NanoGPT** by default and removes `:thinking` from the default path.
 
-## 2-Stage Model Architecture
+## 3-Stage Hybrid Architecture (`--planner gemini`, default)
 
-| Stage | Role | Default Model | Settings | Artifact |
+| Stage | Role | Model Resolution | Mode / Guardrails | Artifact |
 | --- | --- | --- | --- | --- |
-| Stage 1 | `redteam-planner` | `deepseek/deepseek-v4.1-flash-1017-uncensored:thinking` | Deep reasoning over immutable redacted repo manifest + prompt | `redteam-plan.md` |
-| Stage 2 | `redteam-implementer` | `deepseek/deepseek-v4.1-flash-1017-uncensored` | No `:thinking`, `temperature: 0.2`, consumes immutable prefix + pinned Stage 1 plan | `redteam-result.md` |
+| Stage 1 | `Architecture Mapper` | `agy_models.resolve_config()["gemini_models"]["economy"]` (default `gemini-4-hydrogen-low`, override `--mapper-model`) | Read-only `agy --mode plan`, schema `schemas/repo-inventory.schema.json`; excludes `.git`, `node_modules`, builds, `.env*`, keys, dumps, and `--prompt-file` | `repo-inventory.json` |
+| Stage 2 | `AppSec Surface Synthesizer` | `agy_models.resolve_config()["gemini_models"]["frontier"]` (default `gemini-4-carbon-high`, override `--synthesizer-model`) | Read-only `agy --mode plan`, schema `schemas/security-surface.schema.json`; host-side `sanitize_security_surface` strips every public domain/URL and redacts secrets | `security-surface.json` |
+| Stage 3 | `Dynamic Runner` | NanoGPT `deepseek/deepseek-v4.1-flash-1017-uncensored` (no `:thinking`, `temperature: 0.2`) | ZDR fail-closed, **Zero-Code-To-NanoGPT** (`--allow-runner-repo-read` default `False`), confined local-only tools, immutable prefix `[messages[0], messages[1]]` | `redteam-findings.json`, `redteam-result.md` |
 
-Both stages share the exact byte-for-byte pinned prefix `[messages[0], messages[1]]` via `ContextWindowManager` to maximize KV prefix cache hits while pruning older non-pinned middle turns every 8 turns or above `--max-context-tokens` (`140000`).
+### Backward-Compatible Fallback (`--planner nanogpt`)
 
-## Environment Variables
+Passing `--planner nanogpt` preserves the 2-stage NanoGPT flow (`deepseek/deepseek-v4.1-flash-1017-uncensored:thinking` -> `deepseek/deepseek-v4.1-flash-1017-uncensored` @ `temperature: 0.2`), emitting `redteam-plan.md`, `redteam-result.md`, and `redteam-report.json`.
+
+## Stage Contracts & Zero-Code-To-NanoGPT
+
+1. **Stage 1 (`repo-inventory.json`)**: Purely factual software-engineering inventory with four required arrays:
+   - `http_surfaces`: HTTP routes, controllers, Server Actions, middlewares/proxies, CSP/header configs.
+   - `baas_surfaces`: client-exposed PostgREST tables/views, RPC functions, Storage buckets, Auth endpoints.
+   - `sql_migrations`: critical SQL migration extracts (RLS `USING`/`WITH CHECK`, triggers, `SECURITY DEFINER`, `FOR UPDATE`, `CHECK`).
+   - `internal_services_and_quotas`: HTML/PDF renderers, image processors, payment webhooks, email senders, quota/plan config files.
+2. **Stage 2 (`security-surface.json`)**: Principal AppSec Reviewer matrix covering:
+   - `stack_and_services` (frameworks, expected local ports, internal workers, session/cookie mechanism, proxy headers)
+   - `auth_roles_matrix` (`tenant_a_admin`, `tenant_a_lowpriv`, `tenant_b_admin`, `anon`, `revoked_member`)
+   - `verification_scenarios` ordered by criticality across all 5 invariant domains:
+     1. `multi_tenant_isolation` (multi-tenant & role/BaaS/path isolation)
+     2. `concurrency_toctou` (TOCTOU concurrency quotas/webhooks)
+     3. `renderer_parser_isolation` (renderer/parser local callback witness `127.0.0.1:19999` + size/pixel/CSV isolation)
+     4. `session_state_integrity` (session/signed-cookie/state-machine integrity)
+     5. `relay_proxy_headers` (outbound relay quotas, proxy IP extraction, CSP/HSTS headers)
+3. **Host-Side Public-Domain Neutralizer (`sanitize_security_surface`)**:
+   - Recursively normalizes every `http://`/`https://` URL whose host is not `127.0.0.1`, `::1`, `localhost`, or an IP inside `--allowed-cidr`: URLs with paths become relative paths (`/api/...`, `/rest/v1/...`, stripping query secrets); bare origins become `http://127.0.0.1`.
+   - Normalizes bare public domains (e.g. `suivi-nc.fr`, `app.prod-saas.com`, `api.stripe.com`, `xyz.supabase.co`) and non-local IPv4 literals to `127.0.0.1` while preserving source filenames and code extensions (`middleware.ts`, `migrations/001_rls.sql`, `next.config.mjs`, `docker-compose.yml`, `README.md`, `package.json`, `index.html`).
+   - Applies `scripts/redact.py` (`redact_obj`) and records `neutralized_public_refs_count` in `redteam-report.json`.
+4. **Stage 3 Prefix Isolation (`ContextWindowManager`)**:
+   - `messages[0]`: external `--prompt-file` content (excluded from Stage 1 scan and never shown to Stages 1/2), or a built-in local dynamic invariant-verification prompt if omitted.
+   - `messages[1]`: sanitized `security-surface.json`, validated local target URLs, local witness URL (`http://127.0.0.1:<port>`), and optional `--auth-context-file` (all URLs validated via `assert_allowed_target_url`; auth tokens redacted in all persisted artifacts).
+   - Zero raw source code, zero `repo-inventory.json`, zero `.env*`, and zero filesystem-reading tools unless `--allow-runner-repo-read` is explicitly passed.
+   - Sliding-window pruning compacts middle turns every 8 turns or above `--max-context-tokens` (`140000`) while keeping `[messages[0], messages[1]]` byte-for-byte immutable and keeping assistant `tool_calls` paired atomically with their `tool` responses.
+
+## Confined Stage 3 Local-Only Tools
+
+Zero shell execution and zero payload generators exist in Stage 3. Only stdlib-only local verification tools are exposed:
+
+- **`local_http_request` (alias `http_probe`)**: Single HTTP request guarded by `assert_allowed_target_url` + `_LocalNoRedirectHandler` (blocks redirects without following, `redirect_blocked: true`), max 16 KB body truncation, returning `status`, `latency_ms`, `headers`, `body_excerpt`, `truncated`, `canaries_detected` (`CANARY_[A-Z0-9_-]+`), and `redirect_blocked`.
+- **`local_parallel_requests` (alias `race_burst`)**: 5..30 synchronized parallel requests using `threading.Barrier` + `ThreadPoolExecutor`; validates every URL upfront before spawning threads and returns `count`, `status_counts`, `min_latency_ms`, `max_latency_ms`, and `canaries_detected`.
+- **`check_callback_witness`**: Queries `LocalCallbackWitness` (`ThreadingHTTPServer` bound strictly to `127.0.0.1` on `--witness-port`, default `19999`; `0` for ephemeral; `--no-witness` to disable) cleaned up transactionally on exit, exception, `atexit`, `SIGINT`, and `SIGTERM`.
+- **`record_verified_finding`**: Persists a finding to `redteam-findings.json` ONLY when `dynamic_evidence` is non-empty AND `replay_confirmed` (or `replayed`) is strictly `true`; rejects theoretical or unreplayed claims.
+- Per-scenario retry cap: `--max-scenario-retries` (default `8`).
+
+## CLI Flags & Environment Variables
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--planner {gemini,nanogpt}` | `gemini` | Select 3-stage hybrid pipeline or legacy 2-stage NanoGPT fallback. |
+| `--mapper-model <slug>` | `agy_models` `economy` (`gemini-4-hydrogen-low`) | Stage 1 model override. |
+| `--synthesizer-model <slug>` | `agy_models` `frontier` (`gemini-4-carbon-high`) | Stage 2 model override. |
+| `--agy-bin <bin>` | `agy_models` `gemini_bin` (`agy`) | Antigravity CLI binary override. |
+| `--allow-runner-repo-read` | `False` | Opt-in bounded redacted file reader for Stage 3 (Zero-Code-To-NanoGPT is default). |
+| `--prompt-file <path>` | *(none)* | External Stage 3 `messages[0]` prompt (excluded from Stage 1 scan). |
+| `--auth-context-file <path>` | *(none)* | Optional local test URLs, role tokens/headers, `CANARY_*` markers, and `witness_url`. |
+| `--witness-port <int>` / `--no-witness` | `19999` / `False` | Loopback callback witness port (`0` for ephemeral) or disable witness listener. |
+| `--max-scenario-retries <int>` | `8` | Per-scenario Stage 3 local tool retry cap. |
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `NANOGPT_API_KEY` | *(required for live calls)* | Bearer token for NanoGPT API (never logged; redacted in errors). |
-| `NANOGPT_BASE_URL` | `https://api.nano-gpt.com/api/subscription/v1` | NanoGPT OpenAI-compatible base URL (override with `--base-url`; requires HTTPS on `nano-gpt.com` / `*.nano-gpt.com` and rejects userinfo unless `--allow-custom-base-url` is explicitly passed for custom HTTPS endpoints or loopback local tests). |
-| `REDTEAM_MAX_COST_USD` | `10.0` | Hard finite estimated USD spend circuit-breaker (override with `--max-cost-usd`; `nan`/`inf`/negative rejected with exit `2`). |
-| `REDTEAM_MAX_STEPS` | `120` | Hard LLM call step circuit-breaker (override with `--max-steps`). |
+| `NANOGPT_BASE_URL` | `https://api.nano-gpt.com/api/subscription/v1` | NanoGPT OpenAI-compatible base URL (requires HTTPS on `nano-gpt.com` / `*.nano-gpt.com` unless `--allow-custom-base-url` is passed). |
+| `REDTEAM_MAX_COST_USD` | `10.0` | Hard finite estimated USD spend circuit-breaker (`--max-cost-usd`). |
+| `REDTEAM_MAX_STEPS` | `120` | Hard LLM call step circuit-breaker (`--max-steps`). |
 
-## Safety & Confinement Guardrails
+## Guardrails Summary
 
-### 1. Zero Data Retention (ZDR) Fail-Closed
-- Enabled by default (`--no-zdr` is opt-in only and not recommended).
-- **Important server-side prerequisite**: real NanoGPT enforces ZDR server-side via the API key policy. Configure `zdr_policy = ZDR only` on your NanoGPT API key in addition to the client-side request markers below.
-- Every request includes `X-NanoGPT-ZDR: required` and `"provider": {"zdr": true}`.
-- Fail-closed checks:
-  - Always aborts immediately (`ZdrRequiredError`, exit `7`, zero fallback) if `X-NanoGPT-ZDR-Enforced: false` is returned on any HTTP status.
-  - Aborts on `"zdr_provider_required"` when returned on HTTP `>= 400` responses or inside a parsed JSON `error` object — never scanning raw 2xx model text so valid defensive discussions of `zdr_provider_required` do not false-abort.
-  - Pass `--require-zdr-header` to additionally require an explicit `X-NanoGPT-ZDR-Enforced: true` header on 2xx responses (disabled by default because NanoGPT may omit the confirmation header when enforcing `zdr_policy = ZDR only` server-side). `redteam-report.json` records `zdr_header_confirmed`.
-- HTTP redirects on NanoGPT API calls are refused via `NoRedirectHandler` (exiting `7` with `NanoGptTransportError`).
-
-### 2. Local-Only Target URL Validator (`assert_allowed_target_url`)
-Every `--target-url` and `--extra-allowed-urls` value is validated **locally before any LLM call** (the pipeline never sends HTTP traffic to target URLs) and passed through `scripts/redact.py` before appearing in prompts, reports, or stdout:
-- Schemes: `http` and `https` only; URL credentials (`user:pass@host`) are rejected.
-- Pre-DNS obfuscation rejection: blocks decimal IPs (`2130706433`), hex IPs (`0x7f000001`, `0x7f.0.0.1`), octal/leading-zero IPs (`0177.0.0.1`), and shorthand IPv4 (`127.1`).
-- DNS rebinding protection: every resolved IP (unwrapping IPv4-mapped IPv6 `::ffff:a.b.c.d`) must be `127.0.0.1`, `::1`, or inside an explicitly approved `--allowed-cidr`.
-- Explicit blocks: public IPs, link-local (`169.254.0.0/16`, `fe80::/10`), cloud metadata (`169.254.169.254`, `fd00:ec2::254`), unspecified (`0.0.0.0`, `::`), and multicast.
-- `--allowed-cidr` values must be strictly private RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), RFC4193 (`fc00::/7`), or loopback, and must never overlap link-local or metadata ranges.
-- Optional `--allowed-port` restricts effective ports; `validate_redirect_location` is exported as a validated helper that enforces the same local-only confinement rules on redirect `Location` headers for callers that inspect local redirects.
-
-### 3. Sensitive-File Exclusion & Secret Redaction
-- Skips `.env`, `.env.*`, `*.env`, and `.envrc` (allowing only `.env.example`, `.env.sample`, `.env.template`), private keys/certs/keystores (`*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`), Terraform state/vars (`*.tfstate`, `*.tfstate.*`, `*.tfvars`, `*.tfvars.json`), credential stores (`.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `credentials.json`, `service-account*.json`, `*secret*.json`, `*secrets*.yaml/.yml`), DB dumps (`*.sql.gz`, `*.sql.bz2`, `*.dump`, `*.bak`, `*prod*dump*`), and sensitive directories (`.git/`, `.ssh/`, `.gnupg/`, `.aws/`, `.kube/`, `.docker/`).
-- Rejects symlinks resolving outside the repository root, skips non-regular special files (FIFOs/sockets/devices), and reads bounded file chunks.
-- All collected manifest excerpts (including underscore-prefixed env secrets like `DB_PASSWORD=` / `GITHUB_TOKEN=` / `STRIPE_SECRET_KEY=`), prompts, validated URLs, `base_url`, error messages, and emitted artifacts pass through `scripts/redact.py`.
-
-### 4. Transactional `/dev/shm` Scratch Workspace
-- Ephemeral scratch files live under `/dev/shm/gearbox-redteam-<run-id>-<rand>/` (directory `0700`, files `0600`), falling back to `tempfile.gettempdir()` only if `/dev/shm` is unavailable.
-- Always purged on normal exit, exception, `atexit`, `SIGINT`, and `SIGTERM`.
+- **ZDR Fail-Closed**: Sends `X-NanoGPT-ZDR: required` + `"provider": {"zdr": true}`; aborts (`ZdrRequiredError`, exit `7`, zero fallback) on `X-NanoGPT-ZDR-Enforced: false` or `zdr_provider_required` on HTTP `>= 400` / JSON `error`. Set `zdr_policy = ZDR only` on the NanoGPT API key; pass `--require-zdr-header` to require `X-NanoGPT-ZDR-Enforced: true`.
+- **Strict Local-Only URL Validator (`assert_allowed_target_url`)**: Allows only `http`/`https` without credentials; rejects decimal/hex/octal/shorthand obfuscated IPs pre-DNS; requires every resolved IP (unwrapping `::ffff:a.b.c.d`) to be `127.0.0.1`, `::1`, or inside validated private `--allowed-cidr` (RFC1918/RFC4193, excluding link-local/metadata/unspecified/multicast).
+- **Sensitive-File Exclusion & Redaction**: Skips `.env*` (except `.example`/`.sample`/`.template`), `.envrc`, keys/certs/keystores, Terraform state/vars, credential stores, DB dumps, sensitive dirs, external symlinks, and special files; redacts all artifacts and auth tokens via `scripts/redact.py`.
+- **Transactional `/dev/shm` Scratch**: Ephemeral scratch under `/dev/shm/gearbox-redteam-<run-id>-<rand>/` (`0700`/`0600`), purged on exit, exception, `atexit`, `SIGINT`, and `SIGTERM`.
 
 ## Artifact Layout & Exit Codes
 
 Default output directory: `.gearbox/runs/redteam-<YYYYMMDDTHHMMSSZ>-<shortid>/` (override via `--out-dir`):
-- `redteam-plan.md`: redacted Stage 1 planning output (or partial notice if stopped early).
-- `redteam-result.md`: redacted Stage 2 implementation deliverables (or partial notice if stopped early).
-- `redteam-report.json`: atomic JSON run summary (`status`, `partial`, `zdr_required`, `require_zdr_header`, `zdr_header_confirmed`, `base_url`, `models`, `validated_urls`, `prefix_sha256`, `excluded_sensitive_count`, `budget`, `artifacts`).
+- `repo-inventory.json`: redacted Stage 1 inventory (preserved atomically even if Stage 2 or 3 fails).
+- `security-surface.json`: host-sanitized Stage 2 invariant matrix (preserved atomically even if Stage 3 fails).
+- `redteam-findings.json`: verified, replayed dynamic findings (`verified_findings`, `rejected_findings_count`).
+- `redteam-result.md`: redacted Stage 3 verification summary (or partial notice if stopped early).
+- `redteam-report.json`: atomic JSON run summary (`planner_mode`, `status`, `partial`, `models`, `stages_completed`, `allow_runner_repo_read`, `prompt_file_excluded`, `neutralized_public_refs_count`, `verified_findings_count`, `zdr_required`, `zdr_header_confirmed`, `validated_urls`, `prefix_sha256`, `budget`, `artifacts`).
 
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Pipeline (or `--dry-run` / `--self-test`) completed successfully. |
-| `2` | Invalid CLI usage, configuration/base-URL/numeric error, or blocked target URL. |
-| `4` | Cost or step circuit-breaker triggered (`status: "budget_stopped"`, `partial: true`, atomic partial artifacts saved). |
-| `7` | Missing `NANOGPT_API_KEY`, ZDR fail-closed refusal (`status: "zdr_blocked"`), or HTTP/redirect/provider failure (`status: "provider_error"`); any completed Stage 1 plan and partial report are atomically saved on Stage 1/2 failures. |
+| `2` | Invalid CLI usage, configuration/base-URL/numeric error, or blocked target URL / auth-context URL. |
+| `4` | Cost or step circuit-breaker triggered (`status: "budget_stopped"`, `partial: true`, prior stage artifacts preserved). |
+| `7` | Missing `NANOGPT_API_KEY`, Gemini stage failure (`status: "gemini_stage_error"`), ZDR fail-closed refusal (`status: "zdr_blocked"`), or provider/HTTP failure (`status: "provider_error"`); completed earlier-stage artifacts and partial report are saved atomically. |

@@ -484,6 +484,7 @@ class SensitiveContextTests(unittest.TestCase):
                 "Review container configuration",
                 repo_path=repo,
                 out_dir=out,
+                planner_mode="nanogpt",
                 api_key="sk-test",
                 transport=mock_transport,
             )
@@ -609,6 +610,7 @@ class BudgetAndPipelineTests(unittest.TestCase):
                 "Harden local endpoint authentication",
                 repo_path=repo,
                 out_dir=out,
+                planner_mode="nanogpt",
                 target_url="http://127.0.0.1:3000",
                 api_key="sk-test-key",
                 transport=mock_transport,
@@ -671,6 +673,7 @@ class BudgetAndPipelineTests(unittest.TestCase):
                 "Review auth boundaries",
                 repo_path=repo,
                 out_dir=out,
+                planner_mode="nanogpt",
                 api_key="sk-test",
                 max_cost_usd=0.05,
                 transport=expensive_stage1,
@@ -710,6 +713,7 @@ class BudgetAndPipelineTests(unittest.TestCase):
                 "Check step cap",
                 repo_path=repo,
                 out_dir=out,
+                planner_mode="nanogpt",
                 api_key="sk-test",
                 max_steps=1,
                 transport=single_step_transport,
@@ -758,6 +762,7 @@ class BudgetAndPipelineTests(unittest.TestCase):
                         "Harden local service",
                         repo_path=repo,
                         out_dir=out,
+                        planner_mode="nanogpt",
                         api_key="sk-stage2-secret",
                         transport=staged_transport,
                     )
@@ -800,6 +805,7 @@ class BudgetAndPipelineTests(unittest.TestCase):
                 "Malformed choice check",
                 repo_path=repo,
                 out_dir=out,
+                planner_mode="nanogpt",
                 api_key="sk-test",
                 transport=lambda _u, _h, _p, _t: (
                     200,
@@ -856,6 +862,7 @@ class BudgetAndPipelineTests(unittest.TestCase):
                 "Inspect local server",
                 repo_path=repo,
                 out_dir=out,
+                planner_mode="nanogpt",
                 target_url="http://127.0.0.1:3000/?api_key=supersecret123",
                 api_key="sk-test",
                 transport=mock_transport,
@@ -1120,6 +1127,846 @@ class CliAndGuardIntegrationTests(unittest.TestCase):
         self.assertTrue(
             orchestrator_guard._bash_allowed('python3 "${CLAUDE_PLUGIN_ROOT}/scripts/nanogpt_redteam.py" --dry-run')[0]
         )
+
+
+def _sample_repo_inventory() -> dict:
+    return {
+        "schema_version": 1,
+        "repo_name": "saas-demo",
+        "detected_stack": ["typescript", "node"],
+        "http_surfaces": [
+            {
+                "kind": "route",
+                "method": "GET",
+                "path_or_route": "/api/tenants",
+                "source_file": "app/api/tenants/route.ts",
+                "auth_guards": ["requireSession"],
+            },
+            {
+                "kind": "middleware",
+                "path_or_route": "/*",
+                "source_file": "middleware.ts",
+                "notes": "Extracts client IP and sets CSP headers",
+            },
+        ],
+        "baas_surfaces": [
+            {
+                "kind": "table",
+                "name": "items",
+                "source_file": "migrations/001_rls.sql",
+                "exposure": "postgrest",
+            }
+        ],
+        "sql_migrations": [
+            {
+                "source_file": "migrations/001_rls.sql",
+                "construct": "rls_policy",
+                "object_name": "items_tenant_isolation",
+                "summary": "RLS USING(tenant_id = auth.tenant_id()) WITH CHECK(tenant_id = auth.tenant_id())",
+            }
+        ],
+        "internal_services_and_quotas": [
+            {
+                "kind": "html_pdf_renderer",
+                "name": "invoice-pdf",
+                "source_file": "workers/pdf.ts",
+                "limits_or_notes": "Renders tenant HTML invoices",
+            },
+            {
+                "kind": "payment_webhook",
+                "name": "billing-webhook",
+                "source_file": "app/api/webhooks/billing/route.ts",
+                "limits_or_notes": "Updates quota limits",
+            },
+        ],
+    }
+
+
+def _sample_security_surface_with_public_domains() -> dict:
+    return {
+        "schema_version": 1,
+        "stack_and_services": {
+            "frameworks": ["nextjs", "postgrest"],
+            "expected_local_ports": [3000, 54321],
+            "internal_workers": ["invoice-pdf"],
+            "session_mechanism": "signed_http_only_cookie",
+            "proxy_headers": ["X-Forwarded-For"],
+            "legacy_origin_hint": "https://prod-saas.com",
+            "stripe_origin": "https://api.stripe.com/",
+        },
+        "auth_roles_matrix": {
+            "tenant_a_admin": {"origin": "suivi-nc.fr", "scope": "tenant_a"},
+            "tenant_a_lowpriv": {"scope": "tenant_a_readonly"},
+            "tenant_b_admin": {"origin": "app.prod-saas.com", "scope": "tenant_b"},
+            "anon": {"scope": "public_only"},
+            "revoked_member": {"scope": "none"},
+        },
+        "verification_scenarios": [
+            {
+                "id": "SCEN-01",
+                "domain": "multi_tenant_isolation",
+                "criticality": "critical",
+                "method": "GET",
+                "target_path": "https://suivi-nc.fr/api/tenants?token=prodsecret123",
+                "roles": ["tenant_b_admin", "tenant_a_admin"],
+                "invariant": "Verify https://myproj.supabase.co/rest/v1/items cannot leak tenant A rows",
+                "expected_local_behavior": "403 or empty set; see middleware.ts and migrations/001_rls.sql",
+                "verification_tool": "local_http_request",
+                "source_refs": ["middleware.ts", "migrations/001_rls.sql", "next.config.mjs", "docker-compose.yml", "README.md"],
+            },
+            {
+                "id": "SCEN-02",
+                "domain": "concurrency_toctou",
+                "criticality": "high",
+                "method": "POST",
+                "target_path": "https://api.stripe.com/v1/charges",
+                "roles": ["tenant_a_admin"],
+                "invariant": "Parallel quota deduction must not exceed plan ceiling",
+                "expected_local_behavior": "Single success + 429/409 for excess burst; see package.json",
+                "verification_tool": "local_parallel_requests",
+            },
+            {
+                "id": "SCEN-03",
+                "domain": "renderer_parser_isolation",
+                "criticality": "high",
+                "method": "POST",
+                "target_path": "/api/render-pdf",
+                "roles": ["tenant_a_lowpriv"],
+                "invariant": "Renderer must not perform unsolicited loopback callbacks to http://127.0.0.1:19999/probe/pdf1",
+                "expected_local_behavior": "Zero hits on local witness; see index.html",
+                "verification_tool": "check_callback_witness",
+            },
+        ],
+    }
+
+
+class HybridThreeStagePipelineTests(unittest.TestCase):
+    def test_sanitize_security_surface_strips_public_domains_and_preserves_code_filenames(self):
+        raw = _sample_security_surface_with_public_domains()
+        raw["docker_allowed_service"] = "http://172.28.0.5:8000/internal"
+        raw["cors_wildcard"] = "*.prod-saas.com"
+        raw["metadata_ref"] = "http://169.254.169.254/latest/meta-data/"
+
+        sanitized, count = nr.sanitize_security_surface(raw, allowed_cidrs=["172.28.0.0/16"])
+        blob = json.dumps(sanitized)
+
+        self.assertGreaterEqual(count, 7)
+        for forbidden in (
+            "suivi-nc.fr",
+            "supabase.co",
+            "api.stripe.com",
+            "prod-saas.com",
+            "prodsecret123",
+            "169.254.169.254",
+        ):
+            self.assertNotIn(forbidden, blob)
+
+        # Path-bearing public URLs normalize to relative paths; root URLs normalize to http://127.0.0.1
+        self.assertEqual(sanitized["verification_scenarios"][0]["target_path"], "/api/tenants")
+        self.assertIn("/rest/v1/items", sanitized["verification_scenarios"][0]["invariant"])
+        self.assertEqual(sanitized["verification_scenarios"][1]["target_path"], "/v1/charges")
+        self.assertEqual(sanitized["stack_and_services"]["legacy_origin_hint"], "http://127.0.0.1")
+        self.assertEqual(sanitized["stack_and_services"]["stripe_origin"], "http://127.0.0.1")
+        self.assertEqual(sanitized["auth_roles_matrix"]["tenant_a_admin"]["origin"], "127.0.0.1")
+        self.assertEqual(sanitized["auth_roles_matrix"]["tenant_b_admin"]["origin"], "127.0.0.1")
+        self.assertEqual(sanitized["cors_wildcard"], "127.0.0.1")
+
+        # Allowed loopback & explicitly allowed Docker CIDR preserved
+        self.assertIn("http://127.0.0.1:19999/probe/pdf1", blob)
+        self.assertEqual(sanitized["docker_allowed_service"], "http://172.28.0.5:8000/internal")
+
+        # Source filenames & code extensions remain completely intact
+        for filename in (
+            "middleware.ts",
+            "migrations/001_rls.sql",
+            "next.config.mjs",
+            "docker-compose.yml",
+            "README.md",
+            "package.json",
+            "index.html",
+        ):
+            self.assertIn(filename, blob)
+
+    def test_default_gemini_3stage_pipeline_chains_hydrogen_carbon_deepseek_flash(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "package.json").write_text('{"name":"demo-app"}\n', encoding="utf-8")
+            (repo / "src").mkdir()
+            (repo / "src" / "secret_logic.ts").write_text(
+                "export const SENTINEL_SOURCE_CODE_XYZ = 'NEVER_LEAK_TO_NANOGPT';\n",
+                encoding="utf-8",
+            )
+            (repo / ".env").write_text("DATABASE_URL=postgres://user:ENV_SECRET_SENTINEL@localhost/db\n", encoding="utf-8")
+            out = root / "out"
+
+            gemini_cmds: list[list[str]] = []
+
+            def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                gemini_cmds.append(cmd)
+                self.assertIn("--mode", cmd)
+                self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+                self.assertIn("--json-schema", cmd)
+                if len(gemini_cmds) == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "response": f"```json\n{json.dumps(_sample_security_surface_with_public_domains())}\n```"}), ""
+
+            nanogpt_calls: list[tuple[dict[str, str], dict[str, object]]] = []
+
+            def fake_transport(url, headers, payload, timeout):
+                nanogpt_calls.append((headers, payload))
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({
+                        "choices": [{"message": {"content": "# Dynamic Verification Report\nVerified all local invariants.\n"}}],
+                        "usage": {"prompt_tokens": 300, "completion_tokens": 120, "cached_tokens": 100},
+                    }),
+                )
+
+            code, report = nr.run_pipeline(
+                "Verify multi-tenant isolation and billing quota invariants",
+                repo_path=repo,
+                out_dir=out,
+                target_url="http://127.0.0.1:3000",
+                api_key="sk-test-hybrid",
+                no_witness=True,
+                transport=fake_transport,
+                gemini_runner=fake_gemini,
+            )
+
+            self.assertEqual(code, nr.EXIT_OK)
+            self.assertEqual(report["planner_mode"], "gemini")
+            self.assertEqual(report["status"], "ok")
+            self.assertFalse(report["partial"])
+            self.assertFalse(report["allow_runner_repo_read"])
+            self.assertEqual(report["stages_completed"], ["mapper", "synthesizer", "runner"])
+            self.assertGreaterEqual(report["neutralized_public_refs_count"], 5)
+
+            # Verify exact Gemini models chained via agy_models defaults
+            self.assertEqual(len(gemini_cmds), 2)
+            self.assertEqual(gemini_cmds[0][gemini_cmds[0].index("--model") + 1], "gemini-4-hydrogen-low")
+            self.assertEqual(gemini_cmds[1][gemini_cmds[1].index("--model") + 1], "gemini-4-carbon-high")
+
+            # Verify Stage 3 NanoGPT uses DeepSeek Flash WITHOUT :thinking, temp=0.2, ZDR enforced
+            self.assertEqual(len(nanogpt_calls), 1)
+            hdr, pay = nanogpt_calls[0]
+            self.assertEqual(hdr["X-NanoGPT-ZDR"], "required")
+            self.assertEqual(pay["provider"], {"zdr": True})
+            self.assertEqual(pay["model"], nr.IMPLEMENTER_MODEL)
+            self.assertNotIn(":thinking", str(pay["model"]))
+            self.assertEqual(pay["temperature"], 0.2)
+            self.assertEqual(pay["parallel_tool_calls"], False)
+
+            # Zero-Code-To-NanoGPT: no source sentinel, no .env sentinel, no repo-inventory.json, no repo-read tool
+            sent_blob = json.dumps(pay)
+            self.assertNotIn("SENTINEL_SOURCE_CODE_XYZ", sent_blob)
+            self.assertNotIn("NEVER_LEAK_TO_NANOGPT", sent_blob)
+            self.assertNotIn("ENV_SECRET_SENTINEL", sent_blob)
+            self.assertNotIn("http_surfaces", sent_blob)
+            self.assertNotIn("sql_migrations", sent_blob)
+            self.assertNotIn("suivi-nc.fr", sent_blob)
+            self.assertNotIn("supabase.co", sent_blob)
+
+            tool_names = {t["function"]["name"] for t in pay["tools"]}
+            self.assertEqual(
+                tool_names,
+                {
+                    "local_http_request",
+                    "local_parallel_requests",
+                    "check_callback_witness",
+                    "record_verified_finding",
+                },
+            )
+            self.assertNotIn("read_redacted_repo_file", tool_names)
+
+            # All 5 artifacts persisted atomically
+            for fname in (
+                "repo-inventory.json",
+                "security-surface.json",
+                "redteam-findings.json",
+                "redteam-result.md",
+                "redteam-report.json",
+            ):
+                self.assertTrue((out / fname).is_file(), f"Missing artifact {fname}")
+
+    def test_prompt_file_inside_repo_is_excluded_from_stage1_and_injected_only_in_stage3_messages0(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "package.json").write_text('{"name":"prompt-excl-demo"}\n', encoding="utf-8")
+            prompt_file = repo / "local-redteam-system-prompt.md"
+            sentinel = "PROMPT_FILE_UNIQUE_SENTINEL_987654321"
+            prompt_file.write_text(f"System instructions for Stage 3 only: {sentinel}\n", encoding="utf-8")
+            out = root / "out"
+
+            # Preview scan must completely exclude prompt_file
+            preview = nr.collect_safe_repo_context(repo, exclude_paths=[prompt_file])
+            self.assertNotIn("local-redteam-system-prompt.md", preview["files"])
+            self.assertIn("local-redteam-system-prompt.md", preview["excluded_explicit_paths"])
+            self.assertNotIn(sentinel, json.dumps(preview))
+
+            gemini_prompts: list[str] = []
+
+            def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                p_text = cmd[cmd.index("-p") + 1]
+                gemini_prompts.append(p_text)
+                if len(gemini_prompts) == 1:
+                    inv = _sample_repo_inventory()
+                    # Even if Stage 1 tries to include the prompt file path, host filters it out
+                    inv["http_surfaces"].append(
+                        {"kind": "route", "path_or_route": "/prompt", "source_file": "local-redteam-system-prompt.md"}
+                    )
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": inv}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_security_surface_with_public_domains()}), ""
+
+            stage3_payloads: list[dict] = []
+
+            def fake_transport(url, headers, payload, timeout):
+                stage3_payloads.append(payload)
+                return (
+                    200,
+                    {"X-NanoGPT-ZDR-Enforced": "true"},
+                    json.dumps({
+                        "choices": [{"message": {"content": "Verified with custom Stage 3 system prompt."}}],
+                        "usage": {"prompt_tokens": 150, "completion_tokens": 50},
+                    }),
+                )
+
+            code, report = nr.run_pipeline(
+                "",
+                repo_path=repo,
+                out_dir=out,
+                prompt_file=prompt_file,
+                target_url="http://127.0.0.1:3000",
+                api_key="sk-test-prompt-file",
+                no_witness=True,
+                transport=fake_transport,
+                gemini_runner=fake_gemini,
+            )
+
+            self.assertEqual(code, nr.EXIT_OK)
+            self.assertTrue(report["prompt_file_excluded"])
+            # Sentinel NEVER appears in Stage 1 or Stage 2 prompts or repo-inventory.json
+            for gp in gemini_prompts:
+                self.assertNotIn(sentinel, gp)
+            inv_disk = (out / "repo-inventory.json").read_text(encoding="utf-8")
+            self.assertNotIn("local-redteam-system-prompt.md", inv_disk)
+            self.assertNotIn(sentinel, inv_disk)
+
+            # Sentinel appears ONLY in messages[0] of Stage 3 NanoGPT payload
+            self.assertEqual(len(stage3_payloads), 1)
+            msgs = stage3_payloads[0]["messages"]
+            self.assertEqual(msgs[0]["role"], "system")
+            self.assertIn(sentinel, msgs[0]["content"])
+            for other_msg in msgs[1:]:
+                self.assertNotIn(sentinel, str(other_msg.get("content", "")))
+
+    def test_stage3_failure_after_stages1_and_2_preserves_inventory_surface_and_partial_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            out = root / "out"
+
+            stage_num = 0
+
+            def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                nonlocal stage_num
+                stage_num += 1
+                if stage_num == 1:
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_security_surface_with_public_domains()}), ""
+
+            def failing_zdr_transport(url, headers, payload, timeout):
+                return (
+                    403,
+                    {},
+                    json.dumps({"error": {"code": "zdr_provider_required", "message": "No ZDR route"}}),
+                )
+
+            code, report = nr.run_pipeline(
+                "Check Stage 3 failure preservation",
+                repo_path=repo,
+                out_dir=out,
+                api_key="sk-preserve-secret",
+                no_witness=True,
+                transport=failing_zdr_transport,
+                gemini_runner=fake_gemini,
+            )
+
+            self.assertEqual(code, nr.EXIT_PROVIDER)
+            self.assertEqual(report["status"], "zdr_blocked")
+            self.assertTrue(report["partial"])
+            self.assertEqual(report["stages_completed"], ["mapper", "synthesizer"])
+            self.assertTrue((out / "repo-inventory.json").is_file())
+            self.assertTrue((out / "security-surface.json").is_file())
+            self.assertTrue((out / "redteam-findings.json").is_file())
+            self.assertTrue((out / "redteam-result.md").is_file())
+            self.assertTrue((out / "redteam-report.json").is_file())
+            # Surface on disk is already sanitized even though Stage 3 failed
+            surface_disk = (out / "security-surface.json").read_text(encoding="utf-8")
+            self.assertNotIn("suivi-nc.fr", surface_disk)
+            self.assertNotIn("sk-preserve-secret", (out / "redteam-report.json").read_text(encoding="utf-8"))
+
+    def test_dry_run_default_gemini_mode_and_auth_context_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            cfg_dir = repo / ".gearbox"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.md").write_text(
+                "---\n"
+                "gemini_models:\n"
+                "  economy: custom-hydrogen-low\n"
+                "  frontier: custom-carbon-high\n"
+                "---\n",
+                encoding="utf-8",
+            )
+            prompt_file = repo / "stage3-prompt.md"
+            prompt_file.write_text("Custom prompt\n", encoding="utf-8")
+
+            good_auth = root / "auth-good.json"
+            good_auth.write_text(
+                json.dumps({
+                    "target_url": "http://127.0.0.1:3000",
+                    "witness_url": "http://127.0.0.1:19999",
+                    "roles": {"tenant_a_admin": {"authorization": "Bearer local-test-jwt-secret-123456"}},
+                    "canaries": ["CANARY_TENANT_A_1234"],
+                }),
+                encoding="utf-8",
+            )
+
+            out_ok = root / "out-ok"
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--dry-run",
+                    "--repo-path",
+                    str(repo),
+                    "--out-dir",
+                    str(out_ok),
+                    "--prompt-file",
+                    str(prompt_file),
+                    "--auth-context-file",
+                    str(good_auth),
+                    "--target-url",
+                    "http://127.0.0.1:3000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, nr.EXIT_OK, proc_ok.stderr)
+            payload = json.loads(proc_ok.stdout)
+            self.assertEqual(payload["planner_mode"], "gemini")
+            self.assertEqual(payload["models"]["mapper"], "custom-hydrogen-low")
+            self.assertEqual(payload["models"]["synthesizer"], "custom-carbon-high")
+            self.assertEqual(payload["models"]["runner"], nr.IMPLEMENTER_MODEL)
+            self.assertFalse(payload["allow_runner_repo_read"])
+            self.assertTrue(payload["prompt_file_excluded"])
+            self.assertFalse(Path(payload["scratch_dir"]).exists())
+            self.assertNotIn("local-test-jwt-secret-123456", proc_ok.stdout)
+
+            # Public URL inside --auth-context-file must be blocked with EXIT_USAGE
+            bad_auth = root / "auth-bad.json"
+            bad_auth.write_text(
+                json.dumps({"target_url": "https://prod.example.com/api"}),
+                encoding="utf-8",
+            )
+            proc_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--dry-run",
+                    "--repo-path",
+                    str(repo),
+                    "--out-dir",
+                    str(root / "out-bad"),
+                    "--auth-context-file",
+                    str(bad_auth),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, nr.EXIT_USAGE)
+            self.assertIn("target URL blocked", proc_bad.stderr)
+
+            # Backward-compatible --planner nanogpt CLI opt-in
+            proc_legacy = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--planner",
+                    "nanogpt",
+                    "--dry-run",
+                    "--repo-path",
+                    str(repo),
+                    "--out-dir",
+                    str(root / "out-legacy"),
+                    "--prompt",
+                    "Legacy check",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_legacy.returncode, nr.EXIT_OK, proc_legacy.stderr)
+            legacy_payload = json.loads(proc_legacy.stdout)
+            self.assertEqual(legacy_payload["planner_mode"], "nanogpt")
+            self.assertEqual(legacy_payload["models"]["planner"], nr.PLANNER_MODEL)
+            self.assertEqual(legacy_payload["models"]["implementer"], nr.IMPLEMENTER_MODEL)
+
+
+class ConfinedStage3LocalToolsTests(unittest.TestCase):
+    def _start_test_server(self):
+        hit_counter = {"count": 0, "redirect_target_hits": 0}
+        lock = threading.Lock()
+
+        class TestHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                with lock:
+                    hit_counter["count"] += 1
+                if self.path == "/canary":
+                    body = b"Tenant data: CANARY_TENANT_A_1234 ok"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/large":
+                    body = b"A" * 24_000
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "https://evil.example/exfil")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif self.path == "/race":
+                    time.sleep(0.02)
+                    body = b"ok CANARY_RACE_01"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "9")
+                    self.end_headers()
+                    self.wfile.write(b"not found")
+
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TestHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        return server, port, thread, hit_counter
+
+    def test_local_http_request_canary_truncation_redirect_and_public_block(self):
+        server, port, thread, _ = self._start_test_server()
+        try:
+            # 1. Canary detection
+            res = nr.local_http_request(f"http://127.0.0.1:{port}/canary")
+            self.assertEqual(res["status"], 200)
+            self.assertFalse(res["truncated"])
+            self.assertFalse(res["redirect_blocked"])
+            self.assertEqual(res["canaries_detected"], ["CANARY_TENANT_A_1234"])
+
+            # 2. >16KB body truncation
+            large = nr.local_http_request(f"http://127.0.0.1:{port}/large")
+            self.assertEqual(large["status"], 200)
+            self.assertTrue(large["truncated"])
+            self.assertEqual(len(large["body_excerpt"]), 16_384)
+
+            # 3. Redirect blocked without following
+            redir = nr.local_http_request(f"http://127.0.0.1:{port}/redirect")
+            self.assertEqual(redir["status"], 302)
+            self.assertTrue(redir["redirect_blocked"])
+            self.assertEqual(redir["headers"].get("Location"), "https://evil.example/exfil")
+
+            # 4. Public URL blocked before socket open
+            with self.assertRaises(nr.TargetUrlBlockedError):
+                nr.local_http_request("https://example.com/", resolver=lambda _h: ["93.184.216.34"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_local_parallel_requests_barrier_and_validation(self):
+        server, port, thread, counter = self._start_test_server()
+        try:
+            # Valid batch of 6 synchronized requests
+            specs = [{"url": f"http://127.0.0.1:{port}/race", "method": "GET"} for _ in range(6)]
+            res = nr.local_parallel_requests(specs)
+            self.assertEqual(res["count"], 6)
+            self.assertEqual(res["status_counts"], {"200": 6})
+            self.assertGreaterEqual(res["max_latency_ms"], res["min_latency_ms"])
+            self.assertEqual(res["canaries_detected"], ["CANARY_RACE_01"])
+            self.assertEqual(counter["count"], 6)
+
+            # Reject < 5 and > 30
+            with self.assertRaises(ValueError):
+                nr.local_parallel_requests(specs[:4])
+            with self.assertRaises(ValueError):
+                nr.local_parallel_requests([specs[0]] * 31)
+
+            # Reject batch containing a public URL BEFORE launching any request
+            mixed = specs[:5] + [{"url": "https://example.com/evil", "method": "GET"}]
+            with self.assertRaises(nr.TargetUrlBlockedError):
+                nr.local_parallel_requests(mixed, resolver=lambda _h: ["93.184.216.34"])
+            self.assertEqual(counter["count"], 6)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_local_callback_witness_captures_hits_and_cleans_up_on_exit_and_exception(self):
+        with self.assertRaises(nr.TargetUrlBlockedError):
+            nr.LocalCallbackWitness(host="0.0.0.0", port=0)
+
+        with nr.LocalCallbackWitness(host="127.0.0.1", port=0) as witness:
+            port = witness.bound_port
+            r1 = nr.local_http_request(f"{witness.url}/callback?probe_id=alpha1")
+            r2 = nr.local_http_request(f"{witness.url}/probe/beta2")
+            self.assertEqual(r1["status"], 200)
+            self.assertEqual(r2["status"], 200)
+            self.assertEqual(len(witness.get_hits()), 2)
+            self.assertEqual(len(witness.get_hits("alpha1")), 1)
+            self.assertEqual(len(witness.get_hits("beta2")), 1)
+            self.assertEqual(witness.get_hits("alpha1")[0]["remote_addr"], "127.0.0.1")
+
+        # Port is released after context exit
+        with self.assertRaises(OSError):
+            nr.local_http_request(f"http://127.0.0.1:{port}/after-close", timeout_ms=500)
+
+        # Exception path also closes witness cleanly
+        exc_port = 0
+        with self.assertRaises(RuntimeError):
+            with nr.LocalCallbackWitness(host="127.0.0.1", port=0) as w2:
+                exc_port = w2.bound_port
+                raise RuntimeError("boom")
+        with self.assertRaises(OSError):
+            nr.local_http_request(f"http://127.0.0.1:{exc_port}/after-exc", timeout_ms=500)
+
+    def test_verified_finding_store_rejects_unproven_or_unreplayed_and_accepts_replayed(self):
+        store = nr.VerifiedFindingStore(extra_secrets=["local-jwt-secret-999999"])
+
+        # Reject missing dynamic_evidence
+        self.assertFalse(
+            store.record({"title": "No proof", "severity": "high", "dynamic_evidence": {}, "replay_confirmed": True})["accepted"]
+        )
+        # Reject replay_confirmed=False
+        self.assertFalse(
+            store.record({"title": "Not replayed", "severity": "high", "dynamic_evidence": {"status": 200}, "replay_confirmed": False})["accepted"]
+        )
+        # Reject non-bool truthy replay_confirmed="true"
+        self.assertFalse(
+            store.record({"title": "String bool", "severity": "high", "dynamic_evidence": {"status": 200}, "replay_confirmed": "true"})["accepted"]
+        )
+        # Reject theoretical=True
+        self.assertFalse(
+            store.record({"title": "Theoretical", "severity": "medium", "dynamic_evidence": {"status": 200}, "replay_confirmed": True, "theoretical": True})["accepted"]
+        )
+        self.assertEqual(len(store.findings), 0)
+        self.assertEqual(store.rejected_count, 4)
+
+        # Accept proven & replayed finding, redacting auth-context secrets
+        ok = store.record({
+            "scenario_id": "SCEN-01",
+            "domain": "multi_tenant_isolation",
+            "title": "Cross-tenant canary exposed",
+            "severity": "critical",
+            "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_TENANT_A_1234"], "header_used": "Bearer local-jwt-secret-999999"},
+            "replay_confirmed": True,
+            "replay_observation": "Replayed twice with identical 200 + CANARY_TENANT_A_1234",
+        })
+        self.assertTrue(ok["accepted"])
+        self.assertEqual(len(store.findings), 1)
+        stored_blob = json.dumps(store.findings)
+        self.assertNotIn("local-jwt-secret-999999", stored_blob)
+        self.assertIn("CANARY_TENANT_A_1234", stored_blob)
+
+    def test_stage3_full_tool_calling_loop_keeps_prefix_immutable_and_records_verified_finding(self):
+        server, port, thread, _ = self._start_test_server()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo = root / "repo"
+                repo.mkdir()
+                out = root / "out"
+                auth_file = root / "auth.json"
+                auth_file.write_text(
+                    json.dumps({
+                        "target_url": f"http://127.0.0.1:{port}",
+                        "roles": {"tenant_b_admin": {"authorization": "Bearer tenant-b-local-secret-token-777"}},
+                        "canaries": ["CANARY_TENANT_A_1234"],
+                    }),
+                    encoding="utf-8",
+                )
+
+                stage_idx = 0
+
+                def fake_gemini(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
+                    nonlocal stage_idx
+                    stage_idx += 1
+                    if stage_idx == 1:
+                        return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_repo_inventory()}), ""
+                    return 0, json.dumps({"status": "SUCCESS", "structured_output": _sample_security_surface_with_public_domains()}), ""
+
+                seen_prefixes: list[list[dict]] = []
+                turn = 0
+
+                def scripted_stage3_transport(url, headers, payload, timeout):
+                    nonlocal turn
+                    turn += 1
+                    seen_prefixes.append(payload["messages"][:2])
+                    # Extract dynamic witness URL from messages[1]
+                    ctx_msg = payload["messages"][1]["content"]
+                    if turn == 1:
+                        # Step 1: Call local_http_request against real local server
+                        tc = [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "local_http_request",
+                                "arguments": json.dumps({"scenario_id": "SCEN-01", "url": f"http://127.0.0.1:{port}/canary"}),
+                            },
+                        }]
+                        msg = {"role": "assistant", "content": "", "tool_calls": tc}
+                    elif turn == 2:
+                        # Step 2: Check callback witness (after verifying witness URL was injected)
+                        self.assertIn("http://127.0.0.1:", ctx_msg)
+                        tc = [{
+                            "id": "call_2",
+                            "type": "function",
+                            "function": {
+                                "name": "check_callback_witness",
+                                "arguments": json.dumps({"scenario_id": "SCEN-03", "probe_id": "pdf1"}),
+                            },
+                        }]
+                        msg = {"role": "assistant", "content": "", "tool_calls": tc}
+                    elif turn == 3:
+                        # Step 3: Attempt unproven finding (rejected) AND proven replayed finding (accepted)
+                        tc = [
+                            {
+                                "id": "call_3a",
+                                "type": "function",
+                                "function": {
+                                    "name": "record_verified_finding",
+                                    "arguments": json.dumps({
+                                        "scenario_id": "SCEN-01",
+                                        "title": "Unreplayed guess",
+                                        "severity": "high",
+                                        "dynamic_evidence": {"status": 200},
+                                        "replay_confirmed": False,
+                                    }),
+                                },
+                            },
+                            {
+                                "id": "call_3b",
+                                "type": "function",
+                                "function": {
+                                    "name": "record_verified_finding",
+                                    "arguments": json.dumps({
+                                        "scenario_id": "SCEN-01",
+                                        "domain": "multi_tenant_isolation",
+                                        "title": "Cross-tenant canary leaked on /canary",
+                                        "severity": "critical",
+                                        "dynamic_evidence": {"status": 200, "canaries_detected": ["CANARY_TENANT_A_1234"]},
+                                        "replay_confirmed": True,
+                                        "replay_observation": "Replayed /canary with identical CANARY_TENANT_A_1234 hit",
+                                        "remediation": "Enforce tenant_id predicate in query and RLS policy.",
+                                    }),
+                                },
+                            },
+                        ]
+                        msg = {"role": "assistant", "content": "", "tool_calls": tc}
+                    else:
+                        # Final turn: verify tool outputs were delivered and finish
+                        tool_msgs = [m for m in payload["messages"] if m.get("role") == "tool"]
+                        self.assertGreaterEqual(len(tool_msgs), 4)
+                        msg = {
+                            "role": "assistant",
+                            "content": "# Verification Complete\nConfirmed 1 replayed finding using Bearer tenant-b-local-secret-token-777.\n",
+                        }
+                    return (
+                        200,
+                        {"X-NanoGPT-ZDR-Enforced": "true"},
+                        json.dumps({
+                            "choices": [{"message": msg}],
+                            "usage": {"prompt_tokens": 250, "completion_tokens": 60, "cached_tokens": 180},
+                        }),
+                    )
+
+                code, report = nr.run_pipeline(
+                    "Run dynamic tool loop",
+                    repo_path=repo,
+                    out_dir=out,
+                    target_url=f"http://127.0.0.1:{port}",
+                    auth_context_file=auth_file,
+                    witness_port=0,
+                    api_key="sk-tool-loop",
+                    transport=scripted_stage3_transport,
+                    gemini_runner=fake_gemini,
+                )
+
+                self.assertEqual(code, nr.EXIT_OK)
+                self.assertEqual(turn, 4)
+                self.assertTrue(report["prefix_immutable"])
+                self.assertEqual(report["verified_findings_count"], 1)
+                self.assertEqual(report["rejected_findings_count"], 1)
+
+                # [messages[0], messages[1]] stayed byte-for-byte identical across all 4 Stage 3 turns
+                for p in seen_prefixes[1:]:
+                    self.assertEqual(p, seen_prefixes[0])
+
+                # Persisted artifacts contain the verified finding and redact auth-context tokens
+                findings_disk = json.loads((out / "redteam-findings.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(findings_disk["verified_findings"]), 1)
+                self.assertEqual(findings_disk["verified_findings"][0]["title"], "Cross-tenant canary leaked on /canary")
+                self.assertEqual(findings_disk["rejected_findings_count"], 1)
+
+                result_md = (out / "redteam-result.md").read_text(encoding="utf-8")
+                self.assertNotIn("tenant-b-local-secret-token-777", result_md)
+                self.assertIn("<redacted>", result_md)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_per_scenario_retry_cap_enforced_in_stage3_dispatcher(self):
+        store = nr.VerifiedFindingStore()
+        retry_counts: dict[str, int] = {}
+        for i in range(3):
+            out = nr._dispatch_stage3_tool(
+                "check_callback_witness",
+                {"scenario_id": "SCEN-CAP"},
+                witness=None,
+                finding_store=store,
+                allowed_ports=None,
+                allowed_cidrs=(),
+                resolver=None,
+                scenario_retry_counts=retry_counts,
+                max_scenario_retries=2,
+                allow_runner_repo_read=False,
+                repo_path=ROOT,
+                excluded_paths=(),
+            )
+            if i < 2:
+                self.assertNotIn("error", out)
+            else:
+                self.assertEqual(out.get("error"), "scenario_retry_cap_exceeded")
 
 
 if __name__ == "__main__":
