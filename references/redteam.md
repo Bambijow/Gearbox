@@ -8,12 +8,12 @@
 | --- | --- | --- | --- | --- |
 | Stage 1 | `Architecture Mapper` | `agy_models.resolve_config()["gemini_models"]["economy"]` (default `gemini-4-hydrogen-low`, override `--mapper-model`) | Read-only `agy --mode plan`, schema `schemas/repo-inventory.schema.json`; excludes `.git`, `node_modules`, builds, `.env*`, keys, dumps, and `--prompt-file` | `repo-inventory.json` |
 | Stage 2 | `AppSec Surface Synthesizer` | `agy_models.resolve_config()["gemini_models"]["frontier"]` (default `gemini-4-carbon-high`, override `--synthesizer-model`) | Read-only `agy --mode plan`, schema `schemas/security-surface.schema.json`; host-side `sanitize_security_surface` strips every public domain/URL and redacts secrets | `security-surface.json` |
-| Stage 3 | `Fast Sweep` | NanoGPT `deepseek/deepseek-v4.1-flash-1017-uncensored` (no `:thinking`, `temperature: 0.2`) | ZDR fail-closed, **Zero-Code-To-NanoGPT** (`--allow-runner-repo-read` default `False`), ~65% step budget (`--stage3-max-steps`), confined local-only tools, immutable 2-message prefix `[messages[0], messages[1]]` | `stage3-handoff.json` |
-| Stage 4 | `Deep Escalation` | NanoGPT `deepseek/deepseek-v4.1-flash-1017-uncensored:thinking` (`temperature: 0.6`, timeout `120s`, override `--stage4-model`) | Enabled by default (`--no-stage4-escalation` disables); ZDR fail-closed, **Zero-Code-To-NanoGPT**, remaining ~35% step budget (`--stage4-max-steps`) bounded by shared cumulative `BudgetGuard`, immutable 3-message prefix `[messages[0], messages[1], messages[2]]`, strict multi-turn `reasoning_content`/`<think>` scrubbing | `redteam-findings.json`, `redteam-report.md`, `redteam-result.md`, `redteam-report.json` |
+| Stage 3 | `Fast Sweep` | NanoGPT `deepseek/deepseek-v4.1-flash-1214-uncensored` (no `:thinking`, `temperature: 0.2`) | ZDR fail-closed, **Zero-Code-To-NanoGPT** (`--allow-runner-repo-read` default `False`), ~65% step budget (`--stage3-max-steps`), confined local-only tools, immutable 2-message prefix `[messages[0], messages[1]]` | `stage3-handoff.json` |
+| Stage 4 | `Deep Escalation` | NanoGPT `deepseek/deepseek-v4.1-flash-1214-uncensored:thinking` (`temperature: 0.6`, timeout `120s`, override `--stage4-model`) | Enabled by default (`--no-stage4-escalation` disables); ZDR fail-closed, **Zero-Code-To-NanoGPT**, remaining ~35% step budget (`--stage4-max-steps`) bounded by shared cumulative `BudgetGuard`, immutable 3-message prefix `[messages[0], messages[1], messages[2]]`, strict multi-turn `reasoning_content`/`<think>` scrubbing | `redteam-findings.json`, `redteam-report.md`, `redteam-result.md`, `redteam-report.json` |
 
 ### Backward-Compatible Fallback (`--planner nanogpt`)
 
-Passing `--planner nanogpt` preserves the 2-stage NanoGPT flow (`deepseek/deepseek-v4.1-flash-1017-uncensored:thinking` -> `deepseek/deepseek-v4.1-flash-1017-uncensored` @ `temperature: 0.2`), emitting `redteam-plan.md`, `redteam-result.md`, and `redteam-report.json`.
+Passing `--planner nanogpt` preserves the 2-stage NanoGPT flow (`deepseek/deepseek-v4.1-flash-1214-uncensored:thinking` -> `deepseek/deepseek-v4.1-flash-1214-uncensored` @ `temperature: 0.2`), emitting `redteam-plan.md`, `redteam-result.md`, and `redteam-report.json`.
 
 ## Stage Contracts & Zero-Code-To-NanoGPT
 
@@ -74,7 +74,7 @@ Zero shell execution and zero payload generators exist in Stages 3 and 4. Only s
 | `--synthesizer-model <slug>` | `agy_models` `frontier` (`gemini-4-carbon-high`) | Stage 2 model override. |
 | `--agy-bin <bin>` | `agy` | Antigravity CLI binary override (ignores repo-local config). |
 | `--no-stage4-escalation` | `False` | Disable Stage 4 Deep Escalation (`:thinking`) in `--planner gemini` mode. |
-| `--stage4-model <slug>` | `deepseek/deepseek-v4.1-flash-1017-uncensored:thinking` | Stage 4 Deep Escalation model override. |
+| `--stage4-model <slug>` | `deepseek/deepseek-v4.1-flash-1214-uncensored:thinking` | Stage 4 Deep Escalation model override. |
 | `--stage4-temperature <float>` | `0.6` | Stage 4 sampling temperature (`0.0 <= t <= 2.0`). |
 | `--stage4-timeout <float>` | `120.0` | Stage 4 HTTP request timeout in seconds (`> 0`). |
 | `--stage3-max-steps <int>` | `~65%` of `--max-steps` (`78` of `120`) | Optional Stage 3 step budget override. |

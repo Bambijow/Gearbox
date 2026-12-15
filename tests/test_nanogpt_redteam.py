@@ -3310,7 +3310,7 @@ class Stage4DeepEscalationTests(unittest.TestCase):
                 for hdr, pay, t_sec in s4_calls:
                     self.assertEqual(hdr["X-NanoGPT-ZDR"], "required")
                     self.assertEqual(pay["provider"], {"zdr": True})
-                    self.assertEqual(pay["model"], "deepseek/deepseek-v4.1-flash-1017-uncensored:thinking")
+                    self.assertEqual(pay["model"], "deepseek/deepseek-v4.1-flash-1214-uncensored:thinking")
                     self.assertEqual(pay["temperature"], 0.6)
                     self.assertEqual(t_sec, 120.0)
                     self.assertEqual(pay["parallel_tool_calls"], False)

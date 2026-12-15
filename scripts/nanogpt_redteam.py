@@ -4,15 +4,15 @@
 Default 4-stage hybrid funnel (--planner gemini):
 - Stage 1 (Architecture Mapper): Gemini 4 Hydrogen (economy, read-only --mode plan) -> repo-inventory.json
 - Stage 2 (AppSec Surface Synthesizer): Gemini 4 Carbon High (frontier, read-only --mode plan) -> sanitized security-surface.json
-- Stage 3 (Fast Sweep): NanoGPT deepseek/deepseek-v4.1-flash-1017-uncensored (no :thinking, temperature=0.2, ZDR fail-closed)
+- Stage 3 (Fast Sweep): NanoGPT deepseek/deepseek-v4.1-flash-1214-uncensored (no :thinking, temperature=0.2, ZDR fail-closed)
   with Zero-Code-To-NanoGPT by default, ~65% of step budget, strictly confined local-only tools -> stage3-handoff.json
-- Stage 4 (Deep Escalation): NanoGPT deepseek/deepseek-v4.1-flash-1017-uncensored:thinking (temperature=0.6, timeout=120s, ZDR fail-closed)
+- Stage 4 (Deep Escalation): NanoGPT deepseek/deepseek-v4.1-flash-1214-uncensored:thinking (temperature=0.6, timeout=120s, ZDR fail-closed)
   focused strictly on Stage 3 escalation leads (~35% remaining step budget, shared cumulative BudgetGuard, 3-message pinned prefix,
   and strict reasoning_content / <think> multi-turn history scrubbing). Disable with --no-stage4-escalation.
 
 Backward-compatible 2-stage NanoGPT fallback (--planner nanogpt):
-- Stage 1 (redteam-planner): deepseek/deepseek-v4.1-flash-1017-uncensored:thinking
-- Stage 2 (redteam-implementer): deepseek/deepseek-v4.1-flash-1017-uncensored (temperature=0.2)
+- Stage 1 (redteam-planner): deepseek/deepseek-v4.1-flash-1214-uncensored:thinking
+- Stage 2 (redteam-implementer): deepseek/deepseek-v4.1-flash-1214-uncensored (temperature=0.2)
 
 Guardrails:
 - Zero-Code-To-NanoGPT by default (--allow-runner-repo-read defaults to False across Stages 3 + 4)
@@ -74,8 +74,8 @@ except ImportError:
 DEFAULT_BASE_URL = "https://api.nano-gpt.com/api/subscription/v1"
 DEFAULT_PLANNER_MODE = "gemini"
 PLANNER_MODES = ("gemini", "nanogpt")
-PLANNER_MODEL = "deepseek/deepseek-v4.1-flash-1017-uncensored:thinking"
-IMPLEMENTER_MODEL = "deepseek/deepseek-v4.1-flash-1017-uncensored"
+PLANNER_MODEL = "deepseek/deepseek-v4.1-flash-1214-uncensored:thinking"
+IMPLEMENTER_MODEL = "deepseek/deepseek-v4.1-flash-1214-uncensored"
 RUNNER_MODEL = IMPLEMENTER_MODEL
 IMPLEMENTER_TEMPERATURE = 0.2
 RUNNER_TEMPERATURE = IMPLEMENTER_TEMPERATURE
@@ -128,14 +128,14 @@ EXIT_PROVIDER = 7
 # USD per 1M tokens (NanoGPT live catalog defaults)
 DEFAULT_PRICING_PER_1M: dict[str, dict[str, float]] = {
     PLANNER_MODEL: {
-        "prompt": 0.33,
-        "completion": 1.32,
-        "cached_prompt": 0.046,
+        "prompt": 0.142,
+        "completion": 0.57,
+        "cached_prompt": 0.0095,
     },
     IMPLEMENTER_MODEL: {
-        "prompt": 0.33,
-        "completion": 1.32,
-        "cached_prompt": 0.011,
+        "prompt": 0.142,
+        "completion": 0.57,
+        "cached_prompt": 0.0095,
     },
 }
 
@@ -1102,8 +1102,8 @@ def _pricing_for_model(model: str) -> dict[str, float]:
     if model in DEFAULT_PRICING_PER_1M:
         return DEFAULT_PRICING_PER_1M[model]
     if model.endswith(":thinking"):
-        return {"prompt": 0.33, "completion": 1.32, "cached_prompt": 0.046}
-    return {"prompt": 0.33, "completion": 1.32, "cached_prompt": 0.011}
+        return DEFAULT_PRICING_PER_1M[PLANNER_MODEL]
+    return DEFAULT_PRICING_PER_1M[IMPLEMENTER_MODEL]
 
 
 def _coerce_nonneg_int(value: Any) -> int:
@@ -6321,7 +6321,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--stage4-model",
         default=STAGE4_MODEL,
-        help="Stage 4 Deep Escalation model (default deepseek/deepseek-v4.1-flash-1017-uncensored:thinking).",
+        help="Stage 4 Deep Escalation model (default deepseek/deepseek-v4.1-flash-1214-uncensored:thinking).",
     )
     ap.add_argument(
         "--stage4-temperature",

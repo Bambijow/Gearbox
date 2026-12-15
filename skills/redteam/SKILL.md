@@ -12,8 +12,8 @@ Read `references/redteam.md` for schemas, flags, env vars, exit codes, and artif
 
 1. **Stage 1 (`Architecture Mapper`)**: Gemini 4 Hydrogen (`economy`, `--mode plan`) scans local repo (excluding `.env*`, keys, dumps, `--prompt-file`) -> `repo-inventory.json`.
 2. **Stage 2 (`AppSec Surface Synthesizer`)**: Gemini 4 Carbon High (`frontier`, `--mode plan`) builds a local invariant matrix; `sanitize_security_surface` neutralizes public domains/URLs to relative paths or `127.0.0.1` and redacts secrets -> `security-surface.json`.
-3. **Stage 3 (`Fast Sweep`)**: NanoGPT `deepseek/deepseek-v4.1-flash-1017-uncensored` (`temp: 0.2`, ZDR fail-closed, ~65% steps) runs with **Zero-Code-To-NanoGPT** and confined tools (`local_http_request`, `local_parallel_requests`, `check_callback_witness`, `record_verified_finding`). Host builds sanitized `stage3-handoff.json`.
-4. **Stage 4 (`Deep Escalation`)**: NanoGPT `deepseek/deepseek-v4.1-flash-1017-uncensored:thinking` (`temp: 0.6`, `120s` timeout, ZDR fail-closed, ~35% steps under shared `BudgetGuard`) investigates `escalation_leads` with 3-message pinned prefix (`messages[0..2]`) and `reasoning_content`/`<think>` scrubbing. Short-circuits on `--no-stage4-escalation`, empty leads, or exhausted budget.
+3. **Stage 3 (`Fast Sweep`)**: NanoGPT `deepseek/deepseek-v4.1-flash-1214-uncensored` (`temp: 0.2`, ZDR fail-closed, ~65% steps) runs with **Zero-Code-To-NanoGPT** and confined tools (`local_http_request`, `local_parallel_requests`, `check_callback_witness`, `record_verified_finding`). Host builds sanitized `stage3-handoff.json`.
+4. **Stage 4 (`Deep Escalation`)**: NanoGPT `deepseek/deepseek-v4.1-flash-1214-uncensored:thinking` (`temp: 0.6`, `120s` timeout, ZDR fail-closed, ~35% steps under shared `BudgetGuard`) investigates `escalation_leads` with 3-message pinned prefix (`messages[0..2]`) and `reasoning_content`/`<think>` scrubbing. Short-circuits on `--no-stage4-escalation`, empty leads, or exhausted budget.
 
 Pass `--planner nanogpt` for the legacy 2-stage flow (`:thinking` -> flash).
 
