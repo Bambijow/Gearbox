@@ -165,6 +165,7 @@
     "./skills/flow",
     "./skills/issue",
     "./skills/loop",
+    "./skills/goalbox",
     "./skills/spec-to-issue",
     "./skills/resume",
     "./skills/continue-pr",

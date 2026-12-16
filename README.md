@@ -54,6 +54,7 @@ Tu n’as **rien à renommer à la main**. Lors du premier appel à une commande
 
 | Situation | Commande recommandée |
 | --- | --- |
+| Je veux atteindre un objectif de bout en bout **sans aucune interruption** (boucle autonome jusqu'au résultat vérifié ou épuisement du quota, liberté totale de sous-agents selon la config Gearbox) | `/gearbox:goalbox "mon objectif"` |
 | J'ai seulement une idée | `/gearbox:brainstorm "mon idée"` |
 | J'ai une initiative trop grosse ou trop floue pour une seule spec | `/gearbox:wayfinder "destination"` |
 | J'ai déjà une issue GitHub | `/gearbox:issue <URL-ou-numéro>` |

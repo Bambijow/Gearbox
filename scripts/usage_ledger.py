@@ -31,6 +31,12 @@ def read_budgets(run:Path)->dict:
     try:return json.loads(p.read_text(encoding="utf-8")).get("budgets",{})
     except Exception:return {}
 
+def is_goal_mode(run:Path)->bool:
+    p=run/"state.json"
+    if not p.exists():return False
+    try:return bool(json.loads(p.read_text(encoding="utf-8")).get("goal_mode",False))
+    except Exception:return False
+
 import tempfile
 
 WORKER_KINDS={"implementation","simplify","integrate","verify","ship","director"}
@@ -63,8 +69,14 @@ def reconcile_state(run_dir:Path)->dict|None:
 
 def check_dispatch_budget(run_dir:Path,*,provider:str,kind:str)->dict:
     budgets=read_budgets(run_dir)
+    goal_mode=is_goal_mode(run_dir)
     reconciled=reconcile_state(run_dir) or dispatch_counts(load(run_dir/"usage.json"))
     projected=dict(reconciled)
+    if goal_mode:
+        if provider=="gemini": projected["gemini_dispatches"]+=1
+        if kind=="review": projected["review_dispatches"]+=1
+        elif kind in WORKER_KINDS: projected["worker_dispatches"]+=1
+        return {"allowed":True,"goal_mode":True,"reasons":[],"current":reconciled,"projected":projected,"budgets":budgets}
     reasons=[]
     if provider=="gemini":
         projected["gemini_dispatches"]+=1

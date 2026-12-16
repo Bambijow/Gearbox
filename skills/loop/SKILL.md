@@ -6,7 +6,7 @@ argument-hint: "[GitHub issue | spec path | request] [--auto] [--ship] [--max-cy
 
 # Run the engineering loop
 
-Read `references/control-plane.md` and `references/engineering-loop.md`, `references/engineering-rules.md`, `references/spec-clarification.md`, `references/token-efficiency.md`, `references/model-routing.md`, `references/state-machine.md`, `references/evidence-ledger.md`, and `references/risk-budget-policy.md`. Use them as the canonical loop semantics rather than inventing another pipeline.
+Read `references/control-plane.md`, `references/engineering-loop.md`, `references/engineering-rules.md`, `references/spec-clarification.md`, `references/plain-language.md`, `references/token-efficiency.md`, `references/model-routing.md`, `references/state-machine.md`, `references/evidence-ledger.md`, and `references/risk-budget-policy.md`. Use them as the canonical loop semantics. (For uninterrupted autonomous loops until verified PASS or quota exhaustion, use `/goalbox`.)
 
 ## Normalize the input
 
@@ -47,11 +47,11 @@ Do not restart the entire workflow after a failed gate. Later cycles operate on 
 
 ## Finish states
 
-Report exactly one final loop state:
+Record one final state (`PASS`, `BLOCKED`, or `MAX_CYCLES`) in run state; under `communication_style: plain` (default), translate the outcome into everyday language per `references/plain-language.md` without raw status/jargon dumps:
 
-- `PASS`: convergence achieved. State cycle count, acceptance evidence, checks, simplification, review, learning result, shipping state, and whether `/gearbox:retro` is recommended.
-- `BLOCKED`: state the concrete blocker, completed evidence, current branch/worktree state and the smallest decision/action needed to resume.
-- `MAX_CYCLES`: state unresolved validated findings and evidence. Do not claim success and do not ship.
+- `PASS`: what changed, how it was verified, and any notable assumptions (technical details/cycle count/retro only under `technical`).
+- `BLOCKED`: what stopped in plain words, what is saved, and the smallest next step to resume.
+- `MAX_CYCLES`: what still needs work without claiming success or shipping.
 
 For GitHub issue inputs, `/issue` is the shorter convenience entry point to this same loop.
 

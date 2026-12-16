@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 GUARDED_COMMANDS = {
-    "issue", "loop", "flow", "brainstorm", "resume", "continue-pr", "reverse", "autopilot"
+    "issue", "loop", "goalbox", "flow", "brainstorm", "resume", "continue-pr", "reverse", "autopilot"
 }
 APPROVED_SCRIPTS = {
     "agy_models.py", "gemini_claude_router.py",

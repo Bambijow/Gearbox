@@ -28,6 +28,7 @@ from scripts import (
     review_router,
     route_task,
     run_state,
+    usage_ledger,
     web_design_router,
 )
 
@@ -1591,6 +1592,159 @@ class EngineeringGuardrailsTests(unittest.TestCase):
             self.assertIn("usage.json", manifest["copied"])
             self.assertIn("harness-reports.jsonl", manifest["copied"])
             self.assertNotIn("secret_token_1234567890", (out_dir / "harness-reports.jsonl").read_text(encoding="utf-8"))
+
+
+class GoalboxAndPlainLanguageTests(unittest.TestCase):
+    def test_communication_style_defaults_persistence_and_cli(self):
+        self.assertEqual(agy_models.normalize_communication_style(None), "plain")
+        self.assertEqual(agy_models.normalize_communication_style(""), "plain")
+        self.assertEqual(agy_models.normalize_communication_style("simple"), "plain")
+        self.assertEqual(agy_models.normalize_communication_style("technical"), "technical")
+        self.assertEqual(agy_models.normalize_communication_style("EXPERT"), "technical")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_default = agy_models.init_config(root, token_profile="efficient", write=True)
+            self.assertEqual(out_default["communication_style"], "plain")
+            self.assertIn("communication_style: plain", out_default["preview"])
+            self.assertEqual(agy_models.resolve_config(root)["communication_style"], "plain")
+
+            # Explicit technical persists across profile switches and reruns
+            out_tech = agy_models.init_config(root, token_profile="low", communication_style="technical", write=True)
+            self.assertEqual(out_tech["communication_style"], "technical")
+            self.assertIn("communication_style: technical", out_tech["preview"])
+            self.assertEqual(agy_models.resolve_config(root)["communication_style"], "technical")
+            rerun = agy_models.init_config(root, token_profile="efficient", write=True)
+            self.assertEqual(rerun["communication_style"], "technical")
+
+            # CLI --technical / --communication-style plain
+            proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "agy_models.py"),
+                    "init-config", "--cwd", str(root), "--communication-style", "plain", "--write",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            cli_out = json.loads(proc.stdout)
+            self.assertEqual(cli_out["communication_style"], "plain")
+            self.assertEqual(agy_models.resolve_config(root)["communication_style"], "plain")
+
+    def test_goal_mode_unbounded_budgets_quota_lifecycle_and_usage_ledger(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run_dir = root / ".gearbox" / "runs" / "goalbox-demo"
+            d = run_state.init(run_dir, "goalbox-demo", goal_mode=True)
+            self.assertTrue(d["goal_mode"])
+            self.assertEqual(d["communication_style"], "plain")
+            self.assertFalse(d["plan_approval"]["required"])
+            self.assertEqual(d["plan_approval"]["status"], "AUTO_APPROVED")
+            self.assertEqual(d["plan_approval"]["approved_by"], "goalbox")
+            self.assertIsNone(run_state.plan_gate_problem(d))
+            for k in (
+                "max_cycles", "max_worker_dispatches", "max_gemini_dispatches",
+                "max_review_dispatches", "max_model_escalations", "max_pr_repair_cycles",
+            ):
+                self.assertIsNone(d["budgets"][k], k)
+
+            # High dispatch counts never trip BUDGET_EXCEEDED in goal_mode
+            usage_ledger.save(
+                run_dir / "usage.json",
+                {
+                    "schema_version": 2,
+                    "items": [
+                        {"provider": "gemini", "kind": "implementation"} for _ in range(25)
+                    ],
+                },
+            )
+            chk = usage_ledger.check_dispatch_budget(run_dir, provider="gemini", kind="implementation")
+            self.assertTrue(chk["allowed"])
+            self.assertTrue(chk.get("goal_mode"))
+
+            # Quota block and resolve via CLI
+            b_proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "run_state.py"),
+                    "quota-block", "--run-dir", str(run_dir),
+                    "--provider", "gemini", "--message", "Quota exhausted on Gemini",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            blocked = json.loads(b_proc.stdout)
+            self.assertEqual(blocked["status"], "BLOCKED")
+            self.assertEqual(blocked["blocker"]["code"], "QUOTA_EXHAUSTED")
+            self.assertEqual(blocked["blocker"]["provider"], "gemini")
+
+            r_proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "run_state.py"),
+                    "quota-resolve", "--run-dir", str(run_dir),
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            resumed = json.loads(r_proc.stdout)
+            self.assertEqual(resumed["status"], "ACTIVE")
+            self.assertIsNone(resumed["blocker"])
+
+    def test_worker_quota_error_detection_and_exit_code(self):
+        self.assertTrue(gemini_worker.is_quota_error("Error: HTTP 429 RESOURCE_EXHAUSTED quota exceeded"))
+        self.assertTrue(gemini_worker.is_quota_error("", "rate_limit_error: too many requests"))
+        self.assertFalse(gemini_worker.is_quota_error("SyntaxError: invalid syntax"))
+        self.assertTrue(claude_review_worker.is_quota_error("Your credit balance is too low / usage limit reached"))
+        self.assertFalse(claude_review_worker.is_quota_error("FileNotFoundError: missing file"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+
+            fake_agy = root / "fake_agy.py"
+            fake_agy.write_text(
+                "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('429 RESOURCE_EXHAUSTED: quota exceeded\\n')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(0o755)
+            prompt_file = root / "prompt.md"
+            prompt_file.write_text("Do work\n", encoding="utf-8")
+            result_file = root / "result.json"
+
+            proc = subprocess.run(
+                [
+                    sys.executable, str(ROOT / "scripts" / "gemini_worker.py"),
+                    "--kind", "implementation",
+                    "--model", "gemini-4-neon-medium",
+                    "--agy-bin", str(fake_agy),
+                    "--worktree", str(repo),
+                    "--prompt", str(prompt_file),
+                    "--result", str(result_file),
+                    "--owned-path", "app.py",
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, gemini_worker.EXIT_QUOTA)
+            self.assertIn("QUOTA_EXHAUSTED", proc.stderr)
+            err_logs = list(root.glob("result.attempt-*.error.json"))
+            self.assertTrue(err_logs)
+            self.assertTrue(json.loads(err_logs[0].read_text(encoding="utf-8"))["quota_exhausted"])
+
+    def test_goalbox_guard_and_antigravity_bundle_contract(self):
+        self.assertIn("goalbox", antigravity_guard.FRONT)
+        self.assertEqual(antigravity_guard.front_door({"lastUserInput": "/goalbox build feature"}), "goalbox")
+        self.assertEqual(antigravity_guard.front_door({"lastUserInput": "/gearbox:goalbox build feature"}), "goalbox")
+
+        with tempfile.TemporaryDirectory() as td:
+            out = build_antigravity.build(Path(td) / "gearbox")
+            self.assertTrue((out / "skills" / "goalbox" / "SKILL.md").is_file())
+            self.assertTrue((out / "references" / "goalbox-loop.md").is_file())
+            self.assertTrue((out / "references" / "plain-language.md").is_file())
+            orch = (out / "agents" / "gearbox-orchestrator.md").read_text(encoding="utf-8")
+            self.assertIn("references/plain-language.md", orch)
+            self.assertEqual(antigravity_validate.validate_bundle(out), [])
 
 
 if __name__ == "__main__":

@@ -42,6 +42,10 @@
       "max_bytes": 5632,
       "class": "hot-path"
     },
+    "goalbox": {
+      "max_bytes": 5120,
+      "class": "hot-path"
+    },
     "plan": {
       "max_bytes": 4608,
       "class": "hot-path"

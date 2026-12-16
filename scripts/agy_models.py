@@ -34,10 +34,13 @@ HEADER_WORDS = {
 TOKEN_PROFILES = ("low", "efficient", "strict")
 OUTPUT_STYLES = ("standard", "terse", "caveman")
 RECOGNIZED_OUTPUT_STYLES = {"standard", "normal", "terse", "lite", "concise", "caveman", "ultra"}
+COMMUNICATION_STYLES = ("plain", "technical")
+RECOGNIZED_COMMUNICATION_STYLES = {"plain", "simple", "accessible", "beginner", "friendly", "technical", "tech", "expert", "detailed"}
 TOKEN_PROFILE_PRESETS: dict[str, dict] = {
     "low": {
         "token_profile": "low",
         "output_style": "terse",
+        "communication_style": "plain",
         "quality_profile": "dev",
         "max_parallel_workers": 1,
         "max_cycles": 2,
@@ -57,6 +60,7 @@ TOKEN_PROFILE_PRESETS: dict[str, dict] = {
     "efficient": {
         "token_profile": "efficient",
         "output_style": "standard",
+        "communication_style": "plain",
         "quality_profile": "standard",
         "max_parallel_workers": 3,
         "max_cycles": 3,
@@ -76,6 +80,7 @@ TOKEN_PROFILE_PRESETS: dict[str, dict] = {
     "strict": {
         "token_profile": "strict",
         "output_style": "standard",
+        "communication_style": "plain",
         "quality_profile": "release",
         "max_parallel_workers": 3,
         "max_cycles": 3,
@@ -117,6 +122,15 @@ def normalize_output_style(value: str | None) -> str:
     return "standard"
 
 
+def normalize_communication_style(value: str | None) -> str:
+    if not value:
+        return "plain"
+    norm = str(value).strip().lower()
+    if norm in {"technical", "tech", "expert", "detailed"}:
+        return "technical"
+    return "plain"
+
+
 def derive_deep_model(standard: str) -> str:
     for suffix in EFFORT_SUFFIXES:
         if standard.endswith(suffix):
@@ -130,6 +144,7 @@ MANAGED_SCALAR_KEYS = (
     "model_policy",
     "token_profile",
     "output_style",
+    "communication_style",
     "quality_profile",
     "max_parallel_workers",
     "max_cycles",
@@ -308,6 +323,7 @@ def resolve_config(
     config_path: Path | None = None,
     token_profile: str | None = None,
     output_style: str | None = None,
+    communication_style: str | None = None,
 ) -> dict:
     cfg_file = config_path or ((cwd or Path.cwd()) / ".gearbox" / "config.md")
     raw: dict = {}
@@ -383,12 +399,23 @@ def resolve_config(
         else:
             effective_os = preset["output_style"]
 
+    explicit_cs = communication_style if (communication_style and str(communication_style).strip() and communication_style != "from-config") else None
+    if explicit_cs is not None:
+        effective_cs = normalize_communication_style(explicit_cs)
+    else:
+        raw_cs = raw.get("communication_style")
+        if isinstance(raw_cs, str) and raw_cs.strip():
+            effective_cs = normalize_communication_style(raw_cs)
+        else:
+            effective_cs = preset["communication_style"]
+
     orchestrator_model = str(raw.get("orchestrator_model") or "").strip() or gemini_models["standard"]
     return {
         "source": source,
         "model_policy": str(raw.get("model_policy") or "gemini-heavy").strip() or "gemini-heavy",
         "token_profile": tp,
         "output_style": effective_os,
+        "communication_style": effective_cs,
         "quality_profile": _str_field("quality_profile"),
         "max_parallel_workers": _int_field("max_parallel_workers"),
         "max_cycles": max_cycles,
@@ -529,6 +556,7 @@ def init_config(
     token_profile: str = "efficient",
     model_policy: str | None = None,
     output_style: str | None = None,
+    communication_style: str | None = None,
     write: bool = False,
 ) -> dict:
     root = Path(cwd).resolve()
@@ -562,10 +590,20 @@ def init_config(
             effective_os = existing_os if existing_os != old_preset_os else preset["output_style"]
         else:
             effective_os = preset["output_style"]
+    if communication_style and str(communication_style).strip() and communication_style != "from-config":
+        effective_cs = normalize_communication_style(communication_style)
+    else:
+        raw_existing_cs = existing_map.get("communication_style")
+        cleaned_existing_cs = raw_existing_cs.strip().lower() if isinstance(raw_existing_cs, str) else ""
+        if cleaned_existing_cs in RECOGNIZED_COMMUNICATION_STYLES:
+            effective_cs = normalize_communication_style(cleaned_existing_cs)
+        else:
+            effective_cs = preset["communication_style"]
     scalar_updates = {
         "model_policy": effective_policy,
         "token_profile": tp,
         "output_style": effective_os,
+        "communication_style": effective_cs,
         "quality_profile": preset["quality_profile"],
         "max_parallel_workers": preset["max_parallel_workers"],
         "max_cycles": preset["max_cycles"],
@@ -616,6 +654,7 @@ def init_config(
         "ok": True,
         "token_profile": tp,
         "output_style": effective_os,
+        "communication_style": effective_cs,
         "model_policy": effective_policy,
         "config_path": str(cfg_file),
         "written": bool(write),
@@ -815,6 +854,14 @@ def self_test() -> None:
         assert normalize_output_style("ultra") == "caveman"
         assert normalize_output_style("unknown") == "standard"
 
+        assert normalize_communication_style(None) == "plain"
+        assert normalize_communication_style("") == "plain"
+        assert normalize_communication_style("plain") == "plain"
+        assert normalize_communication_style("simple") == "plain"
+        assert normalize_communication_style("technical") == "technical"
+        assert normalize_communication_style("EXPERT") == "technical"
+        assert cfg["communication_style"] == "plain"
+
         low_override = resolve_config(root, token_profile="low-token")
         assert low_override["token_profile"] == "low"
         assert low_override["output_style"] == "terse"
@@ -904,12 +951,16 @@ def main() -> int:
     res.add_argument("--token-profile", choices=["low", "low-token", "efficient", "strict", "from-config"])
     res.add_argument("--output-style", choices=["standard", "terse", "caveman", "from-config"], default=None)
     res.add_argument("--caveman", action="store_true", help="Shorthand for --output-style caveman.")
+    res.add_argument("--communication-style", choices=["plain", "technical", "from-config"], default=None)
+    res.add_argument("--technical", action="store_true", help="Shorthand for --communication-style technical.")
     initp = sub.add_parser("init-config")
     initp.add_argument("--cwd", type=Path, default=Path("."))
     initp.add_argument("--low-token", action="store_true", help="Initialize or update .gearbox/config.md with low-token mode.")
     initp.add_argument("--token-profile", choices=["low", "low-token", "efficient", "strict"], default="efficient")
     initp.add_argument("--output-style", choices=["standard", "terse", "caveman", "from-config"], default=None)
     initp.add_argument("--caveman", action="store_true", help="Shorthand for --output-style caveman.")
+    initp.add_argument("--communication-style", choices=["plain", "technical", "from-config"], default=None)
+    initp.add_argument("--technical", action="store_true", help="Shorthand for --communication-style technical.")
     initp.add_argument("--model-policy", help="Optional model_policy to set or preserve.")
     initp.add_argument("--write", action="store_true", help="Write .gearbox/config.md and .gearbox/.gitignore.")
     args = ap.parse_args()
@@ -924,13 +975,22 @@ def main() -> int:
     if args.cmd == "resolve":
         tp = "low" if args.low_token else args.token_profile
         os_arg = "caveman" if args.caveman else args.output_style
-        out = resolve_config(args.cwd, args.config, token_profile=tp, output_style=os_arg)
+        cs_arg = "technical" if args.technical else args.communication_style
+        out = resolve_config(args.cwd, args.config, token_profile=tp, output_style=os_arg, communication_style=cs_arg)
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
     if args.cmd == "init-config":
         tp = "low" if args.low_token else args.token_profile
         os_arg = "caveman" if args.caveman else args.output_style
-        out = init_config(args.cwd, token_profile=tp, model_policy=args.model_policy, output_style=os_arg, write=args.write)
+        cs_arg = "technical" if args.technical else args.communication_style
+        out = init_config(
+            args.cwd,
+            token_profile=tp,
+            model_policy=args.model_policy,
+            output_style=os_arg,
+            communication_style=cs_arg,
+            write=args.write,
+        )
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return 0
     ap.error("subcommand required: discover | resolve | init-config (or --self-test)")

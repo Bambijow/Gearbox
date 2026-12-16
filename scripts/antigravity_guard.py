@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-FRONT = {"issue", "loop", "flow", "brainstorm", "resume", "continue-pr", "autopilot", "reverse"}
+FRONT = {"issue", "loop", "goalbox", "flow", "brainstorm", "resume", "continue-pr", "autopilot", "reverse"}
 MUTATIONS = {"write_to_file", "replace_file_content", "multi_replace_file_content", "Write", "Edit", "NotebookEdit"}
 READ = {"pwd", "ls", "rg", "grep", "head", "tail", "cat", "wc", "stat", "realpath", "find"}
 SCRIPTS = {

@@ -7,8 +7,8 @@
   "repository": "https://github.com/Bambijow/Gearbox",
   "license": "MIT",
   "suggestedPrompts": [
+    "Run /goalbox to build and verify a feature end-to-end without interruptions",
     "Plan a Gearbox engineering change",
-    "Review a code change with an independent provider",
-    "Configure Gemini and Claude model routing"
+    "Review a code change with an independent provider"
   ]
 }

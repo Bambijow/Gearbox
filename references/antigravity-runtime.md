@@ -27,6 +27,8 @@ Persist the exact returned IDs into `.gearbox/config.md`:
   ```
   This sets `output_style: terse`, `quality_profile: dev`, `max_parallel_workers: 1`, `max_cycles: 2`, `context_max_bytes: 6144`, `ponytail: material-only`, `learning_policy: off`, `web_comp_policy: skip`, and tighter dispatch/escalation budgets while preserving Carbon + Claude Opus on critical architecture and critical-risk reviews.
 - `output_style: standard | terse | caveman`: controls prose verbosity in summaries, notes, and findings (`standard` default for `efficient`/`strict`, `terse` default for `low`, or opt-in `--output-style caveman` / `--caveman` via `/gearbox:setup` or `agy_models.py init-config`). Never compresses code, diffs, specs, PR text, or critical-risk rationale.
+- `communication_style: plain | technical`: controls user-facing jargon level (`plain` default per `references/plain-language.md`: everyday outcome-focused language, no plumbing questions, recommended option clearly marked; set `technical` via `/gearbox:setup --communication-style technical` for raw engineering terminology in chat).
+- `/gearbox:goalbox`: uninterrupted autonomous Gearbox goal loop (`references/goalbox-loop.md`, initialized via `run_state.py init --goal-mode`). Removes artificial cycle/dispatch caps, auto-approves plans, self-resolves ambiguities with documented assumptions, spawns any Gearbox subagents per `.gearbox/config.md`, and stops only on verified `PASS` or provider `QUOTA_EXHAUSTED` (worker exit code `8`).
 
 ## 2. Routing Commands
 

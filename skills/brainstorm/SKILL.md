@@ -14,7 +14,7 @@ Read:
 
 - `references/artifact-contract.md` for durable/transient artifact locations;
 - `references/token-efficiency.md` for context budgets;
-- `references/spec-clarification.md` for the final decision-completeness gate;
+- `references/spec-clarification.md` and `references/plain-language.md` for decision-completeness and plain-language questions;
 - `references/domain-modeling.md` for canonical vocabulary and qualifying ADR decisions;
 - `references/research.md` when a product decision depends on current external facts;
 - `references/control-plane.md` for the parent/worker boundary;
@@ -24,7 +24,7 @@ Read:
 
 For a genuinely fuzzy one-liner, first ask for one concrete moment/outcome and why it matters, then briefly play back the understood intent with guesses marked as guesses. If the request is already concrete, skip that ceremony.
 
-Then classify the request and tell the user the route briefly so they can correct it:
+Then classify the request internally and briefly explain the approach in everyday words (hide internal route labels under `communication_style: plain`):
 
 - **spike** — a feasibility/question probe whose output is an answer/recommendation, not product code to keep;
 - **bounded** — a well-scoped change to an existing flow with at most a small number of product decisions;

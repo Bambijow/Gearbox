@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -70,9 +71,23 @@ except ImportError:
     import usage_ledger
 
 
-def fail(reason):
+EXIT_QUOTA = 8
+QUOTA_ERROR_RE = re.compile(
+    r"(?i)\b(?:quota(?:\s+exceeded|\s+exhausted|\s+limit)?|resource[_\s-]?exhausted|"
+    r"insufficient[_\s-]?quota|rate[_\s-]?limit(?:ed|s)?|too\s+many\s+requests|"
+    r"usage\s+limit|credit\s+balance|out\s+of\s+tokens|token\s+limit\s+exceeded|"
+    r"billing\s+limit|http\s*429|status\s*[:=]?\s*429)\b"
+)
+
+
+def is_quota_error(*texts: str) -> bool:
+    combined = "\n".join(t for t in texts if isinstance(t, str) and t)
+    return bool(combined and QUOTA_ERROR_RE.search(combined))
+
+
+def fail(reason, code: int = 7):
     print("claude-review-worker: " + reason, file=sys.stderr)
-    raise SystemExit(7)
+    raise SystemExit(code)
 
 
 def git(repo, *args):
@@ -599,12 +614,17 @@ def main():
     if proc.returncode:
         if args.run_dir and raw_envelope is not None:
             _record_usage(args.run_dir, did, args.role, model, args.task_kind, "failure", raw_envelope, effort=effort)
-        fail("Claude failed: " + format_claude_failure(proc.stderr, proc.stdout))
+        detail = format_claude_failure(proc.stderr, proc.stdout)
+        if is_quota_error(proc.stderr, proc.stdout, detail):
+            fail("QUOTA_EXHAUSTED: Claude quota or rate limit reached: " + detail, code=EXIT_QUOTA)
+        fail("Claude failed: " + detail)
     try:
         envelope, data = parse(proc.stdout, args.role)
     except SystemExit:
         if args.run_dir and raw_envelope is not None:
             _record_usage(args.run_dir, did, args.role, model, args.task_kind, "failure", raw_envelope, effort=effort)
+        if is_quota_error(proc.stderr, proc.stdout):
+            fail("QUOTA_EXHAUSTED: Claude quota or rate limit reached", code=EXIT_QUOTA)
         raise
     if git(repo, "rev-parse", "HEAD") != base or git(repo, "status", "--porcelain"):
         fail("Read-only Claude review changed worktree")

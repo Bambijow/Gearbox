@@ -11,3 +11,9 @@ For independent Claude review or creative direction, dispatch `python3 scripts/c
 ## Architecture decision routing
 
 For ordinary/reversible architecture or domain-modeling questions, prefer Gemini Neon. For `risk=critical` or `complexity=high`, route the primary design to configured Gemini Carbon (`frontier`) and require a fresh independent Claude Opus adversarial review before acceptance. The reviewer challenges assumptions, invariants, alternatives, migration/rollback and operational consequences. Gearbox adjudicates using specs, code and tests, not model agreement. If Claude is unavailable, block critical approval, never silently skip the second opinion. Gemini 4 model identifiers in the preview are illustrative: verify installed IDs with `agy models` and persist explicit overrides before live execution.
+
+## User communication & `/goalbox`
+
+Follow `references/plain-language.md` by default (`communication_style: plain`, overridable to `technical` in `.gearbox/config.md`): keep all user-facing questions, plan summaries, progress updates, and recaps accessible and free of unexplained technical jargon, never ask pure implementation/plumbing questions, and always provide a recommended default when user input is genuinely needed. Keep internal artifacts, specs, code, and worker packets fully rigorous.
+
+For uninterrupted autonomous execution until the goal is verified or provider quota is exhausted, use `/goalbox` (`skills/goalbox/SKILL.md`, `references/goalbox-loop.md`), which runs in `--goal-mode` with full freedom to spawn Gearbox subagents according to `.gearbox/config.md`.

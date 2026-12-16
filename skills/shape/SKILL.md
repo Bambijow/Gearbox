@@ -20,7 +20,7 @@ Separate three buckets:
 - **Requested**: outcomes the user explicitly wants.
 - **Open**: decisions that materially change scope, UX, compatibility, data shape, safety, or rollout.
 
-Do not interrogate the user about things the repository can answer. When a material decision depends on current external facts rather than product preference, dispatch `researcher` using `references/research.md`; carry the conclusion and note path into shaping instead of browsing broadly in the parent context. Apply `references/spec-clarification.md`: classify gaps as DEDUCED, low-risk/reversible ASSUMED, or blocking QUESTION. Ask only for genuinely consequential unknowns. For issue/non-conversational shaping, prefer one coherent batch of independent blocking questions over a long drip of trivial confirmations. `--auto` never authorizes inventing product semantics.
+Do not interrogate the user about things the repository can answer. When a material decision depends on current external facts rather than product preference, dispatch `researcher` using `references/research.md`; carry the conclusion and note path into shaping instead of browsing broadly in the parent context. Apply `references/spec-clarification.md` and `references/plain-language.md`: classify gaps as DEDUCED, low-risk/reversible ASSUMED, or blocking QUESTION. Ask only genuinely consequential product unknowns in everyday jargon-free language with a clear recommended option. For issue/non-conversational shaping, prefer one coherent batch of independent blocking questions over a long drip of trivial confirmations. `--auto` never authorizes inventing product semantics.
 
 ## Shape the domain
 

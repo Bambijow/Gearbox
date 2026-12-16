@@ -86,9 +86,23 @@ except ImportError:
     import usage_ledger
 
 
-def fail(message):
+EXIT_QUOTA = 8
+QUOTA_ERROR_RE = re.compile(
+    r"(?i)\b(?:quota(?:\s+exceeded|\s+exhausted|\s+limit)?|resource[_\s-]?exhausted|"
+    r"insufficient[_\s-]?quota|rate[_\s-]?limit(?:ed|s)?|too\s+many\s+requests|"
+    r"usage\s+limit|credit\s+balance|out\s+of\s+tokens|token\s+limit\s+exceeded|"
+    r"billing\s+limit|http\s*429|status\s*[:=]?\s*429)\b"
+)
+
+
+def is_quota_error(*texts: str) -> bool:
+    combined = "\n".join(t for t in texts if isinstance(t, str) and t)
+    return bool(combined and QUOTA_ERROR_RE.search(combined))
+
+
+def fail(message, code: int = 7):
     print("gemini-worker: " + message, file=sys.stderr)
-    raise SystemExit(7)
+    raise SystemExit(code)
 
 
 def resolve_model_effort(model, effort):
@@ -451,8 +465,10 @@ def main():
     proc = subprocess.run(cmd, cwd=repo, env=worker_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     elapsed = round(time.time() - started, 3)
     if proc.returncode:
+        quota_hit = is_quota_error(proc.stderr, proc.stdout)
         err_path = _write_failure_log(args.result, {
-            "reason": f"Antigravity exited {proc.returncode}",
+            "reason": "QUOTA_EXHAUSTED" if quota_hit else f"Antigravity exited {proc.returncode}",
+            "quota_exhausted": quota_hit,
             "returncode": proc.returncode,
             "kind": args.kind,
             "model": resolved_model,
@@ -462,13 +478,17 @@ def main():
             "stderr_tail": proc.stderr[-2000:],
             "stdout_tail": proc.stdout[-1000:],
         })
+        if quota_hit:
+            fail(f"QUOTA_EXHAUSTED: Gemini/Antigravity quota or rate limit reached [log: {err_path}]: " + (proc.stderr or proc.stdout)[-600:], code=EXIT_QUOTA)
         hint = " (linked worktree + --sandbox; consider --no-sandbox)" if (sandbox and linked_wt and args.kind in {"integrate", "ship"}) else ""
         fail(f"Antigravity exited {proc.returncode}{hint} [log: {err_path}]: " + proc.stderr[-800:])
     try:
         envelope, payload = parse_response(proc.stdout, args.kind, stderr=proc.stderr)
     except SystemExit:
-        _write_failure_log(args.result, {
-            "reason": "parse_response failed",
+        quota_hit = is_quota_error(proc.stderr, proc.stdout)
+        err_path = _write_failure_log(args.result, {
+            "reason": "QUOTA_EXHAUSTED" if quota_hit else "parse_response failed",
+            "quota_exhausted": quota_hit,
             "returncode": proc.returncode,
             "kind": args.kind,
             "model": resolved_model,
@@ -478,6 +498,8 @@ def main():
             "stderr_tail": proc.stderr[-2000:],
             "stdout_tail": proc.stdout[-2000:],
         })
+        if quota_hit:
+            fail(f"QUOTA_EXHAUSTED: Gemini/Antigravity quota or rate limit reached [log: {err_path}]", code=EXIT_QUOTA)
         raise
     paths = changed_paths(repo, base)
     if is_readonly and paths:

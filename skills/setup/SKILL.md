@@ -1,7 +1,7 @@
 ---
 name: setup
 description: "Configure Gearbox for the current repository: paths, validation, solution memory, model/effort routing, risk gates, execution budgets, Gemini/Ponytail availability, and resumable run state."
-argument-hint: "[--low-token] [--output-style standard|terse|caveman] [--caveman] [optional setup preferences]"
+argument-hint: "[--low-token] [--output-style standard|terse|caveman] [--caveman] [--communication-style plain|technical] [optional preferences]"
 ---
 # Configure Gearbox for this repository
 
@@ -19,7 +19,7 @@ Read `references/capability-routing.md`; for REA setup use `references/rea-integ
 
 ## Model preflight
 
-If the user has not stated a preference, ask once for worker policy (`auto`, `hybrid` recommended, `claude-heavy`, `gemini-heavy`, `gemini-only`, or `custom`), quota profile (`efficient` default, `low` / `--low-token` for lower-quota subscriptions, or `strict`), and output style (`standard` normal prose, `terse` telegraphic recommended for `low`, or `caveman` ultra-compressed fragments). Apply with `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" init-config --cwd . [--low-token] [--output-style <style>|--caveman] --write`. Run `agy_models.py discover` when `agy` exists to resolve real Hydrogen/Neon/Carbon IDs (never silently fall back to defaults). On Antigravity, Neon orchestrates; never author product code. Read `references/control-plane.md`.
+Follow `references/plain-language.md`: never dump raw jargon (`model_policy`, `token_profile`, `caveman`) on a beginner — offer the recommended one-click setup in everyday words, defaulting to `communication_style: plain`. Power users may pick worker policy (`auto`, `hybrid`, `claude-heavy`, `gemini-heavy`, `gemini-only`, `custom`), quota profile (`efficient`, `low`/`--low-token`, `strict`), output style (`standard`, `terse`, `caveman`), and communication style (`plain`, `technical`). Apply via `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/agy_models.py" init-config --cwd . [--low-token] [--output-style <style>|--caveman] [--communication-style plain|technical] --write`. Run `agy_models.py discover` when `agy` exists to resolve real Hydrogen/Neon/Carbon IDs. On Antigravity, Neon orchestrates (`references/control-plane.md`).
 
 ## Config
 
@@ -37,6 +37,7 @@ max_cycles: 3
 learning_policy: conditional
 token_profile: efficient
 output_style: standard
+communication_style: plain
 quality_profile: standard
 result_cache_policy: read-only
 execution_mode: delegated-control-plane
@@ -100,8 +101,8 @@ When `model_policy: hybrid`, `task_review_policy: cross-provider-in-hybrid` mean
 
 `ask-once` means a run prompts only when model policy is missing/unresolved, then offers to persist it. `--models ask` always prompts. If migrating an older Gearbox config, remove legacy intermediate Gemini tiers and normalize to `economy=Hydrogen`, `standard=Neon`, `frontier=Carbon`.
 
-Ensure `.gearbox/.gitignore` ignores `runs/` and `diagnostics/`. Create/regenerate `docs/solutions/index.md` when solution notes already exist. Do not modify `CLAUDE.md` merely to advertise Gearbox.
+Ensure `.gearbox/.gitignore` ignores `runs/` and `diagnostics/`. Regenerate `docs/solutions/index.md` if solution notes exist. Do not edit `CLAUDE.md` just to advertise Gearbox.
 
 ## Control-plane enforcement
 
-Gearbox ships `hooks/hooks.json` plus `scripts/orchestrator_guard.py`. Do not copy this hook into project settings; it activates automatically for orchestrated front doors when the plugin is enabled. The guard stores its per-session marker in the system temp directory, not in the repository.
+Gearbox ships `hooks/hooks.json` and `scripts/orchestrator_guard.py`; do not copy it into project settings. It activates automatically for orchestrated front doors and stores its per-session marker in system temp, not the repo.

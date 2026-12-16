@@ -109,10 +109,14 @@ def normalize(d):
         d["token_profile"]="efficient"; changed=True
     if "output_style" not in d:
         d["output_style"]="standard"; changed=True
+    if "communication_style" not in d:
+        d["communication_style"]="plain"; changed=True
+    if "goal_mode" not in d:
+        d["goal_mode"]=False; changed=True
     d.setdefault("budgets",{})
     for k,v in DEFAULT_BUDGETS.items():
         if k not in d["budgets"]:
-            d["budgets"][k]=v; changed=True
+            d["budgets"][k]=None if d.get("goal_mode") else v; changed=True
     d.setdefault("usage",{})
     for k in ["worker_dispatches","gemini_dispatches","review_dispatches","model_escalations","pr_repair_cycles"]:
         if k not in d["usage"]:
@@ -135,38 +139,61 @@ def _locate_config(run, cwd=None, config_path=None) -> Path | None:
                 return anc / "config.md"
     return None
 
-def init(run, run_id, *, cwd=None, config_path=None, token_profile=None, output_style=None):
+def init(run, run_id, *, cwd=None, config_path=None, token_profile=None, output_style=None, communication_style=None, goal_mode=False):
     p=state_path(run)
     if p.exists():
         d=load(p); d,changed=normalize(d)
+        if goal_mode and not d.get("goal_mode"):
+            d["goal_mode"]=True
+            for k in ("max_cycles","max_worker_dispatches","max_gemini_dispatches","max_review_dispatches","max_model_escalations","max_pr_repair_cycles"):
+                d["budgets"][k]=None
+            d["plan_approval"]["required"]=False
+            if d["plan_approval"].get("status") in {"UNSET","PENDING"}:
+                d["plan_approval"]["status"]="AUTO_APPROVED"
+                d["plan_approval"]["approved_by"]="goalbox"
+            changed=True
         if changed:
             d["updated_at"]=int(time.time()); save(p,d)
         return d
     found_cfg = _locate_config(run, cwd=cwd, config_path=config_path)
     explicit_tp = token_profile if (token_profile and token_profile != "from-config") else None
     explicit_os = output_style if (output_style and output_style != "from-config") else None
-    if found_cfg is not None or explicit_tp is not None or explicit_os is not None:
+    explicit_cs = communication_style if (communication_style and communication_style != "from-config") else None
+    if found_cfg is not None or explicit_tp is not None or explicit_os is not None or explicit_cs is not None:
         sentinel = found_cfg if found_cfg is not None else (Path(run).absolute() / "__no_gearbox_config__.md")
         cfg = agy_models.resolve_config(
             cwd=Path(cwd) if (cwd and found_cfg is not None) else None,
             config_path=sentinel,
             token_profile=explicit_tp,
             output_style=explicit_os,
+            communication_style=explicit_cs,
         )
         effective_tp = cfg["token_profile"]
         effective_os = cfg["output_style"]
+        effective_cs = cfg["communication_style"]
         budgets = {**DEFAULT_BUDGETS, **cfg["budgets"]}
         quality_profile = cfg["quality_profile"]
     else:
         effective_tp = "efficient"
         effective_os = "standard"
+        effective_cs = "plain"
         budgets = DEFAULT_BUDGETS.copy()
         quality_profile = "standard"
+    if goal_mode:
+        for k in ("max_cycles","max_worker_dispatches","max_gemini_dispatches","max_review_dispatches","max_model_escalations","max_pr_repair_cycles"):
+            budgets[k]=None
+    pa = default_plan_approval(required=not goal_mode)
+    if goal_mode:
+        pa["status"]="AUTO_APPROVED"
+        pa["approved_by"]="goalbox"
+        pa["approved_at"]=int(time.time())
     d={
         "schema_version":SCHEMA_VERSION,
         "run_id":run_id,
+        "goal_mode":bool(goal_mode),
         "token_profile":effective_tp,
         "output_style":effective_os,
+        "communication_style":effective_cs,
         "status":"ACTIVE",
         "phase":"INTAKE",
         "cycle":0,
@@ -188,7 +215,7 @@ def init(run, run_id, *, cwd=None, config_path=None, token_profile=None, output_
         "cache":{"hits":0,"misses":0,"items":[]},
         "clarification":{"status":"UNSET","round":0,"questions":[],"answers":{}},
         "human_input":{"status":"UNSET","code":None,"message":None,"questions":[],"answers":{},"response":""},
-        "plan_approval":default_plan_approval(required=True),
+        "plan_approval":pa,
         "blocker":None,
         "issue_preflight":None,
         "learning":{},
@@ -338,6 +365,21 @@ def human_resolve(d, answers=None, response=""):
     d["pending"]=[x for x in d.get("pending",[]) if not str(x).startswith("human:")]
     return hi
 
+def quota_block(d, provider, message):
+    d["status"]="BLOCKED"
+    d["blocker"]={"code":"QUOTA_EXHAUSTED","provider":provider or "unknown","message":message}
+    d["last_error"]=message
+    d["pending"]=[x for x in d.get("pending",[]) if not str(x).startswith("quota:")]+[f"quota:{provider or 'unknown'}"]
+    return d["blocker"]
+
+def quota_resolve(d):
+    if (d.get("blocker") or {}).get("code")!="QUOTA_EXHAUSTED":
+        die("run is not QUOTA_EXHAUSTED")
+    d["blocker"]=None
+    d["status"]="ACTIVE"
+    d["pending"]=[x for x in d.get("pending",[]) if not str(x).startswith("quota:")]
+    return d
+
 def sync_usage_from_ledger(run, d):
     up = Path(run) / "usage.json"
     if not up.is_file():
@@ -413,7 +455,7 @@ def self_test():
 def main():
     ap=argparse.ArgumentParser()
     sp=ap.add_subparsers(dest="cmd",required=True)
-    a=sp.add_parser("init"); a.add_argument("--run-dir",required=True); a.add_argument("--run-id",required=True); a.add_argument("--cwd",type=Path); a.add_argument("--config",type=Path); a.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"]); a.add_argument("--low-token",action="store_true"); a.add_argument("--output-style",choices=["standard","terse","caveman","from-config"],default=None); a.add_argument("--caveman",action="store_true")
+    a=sp.add_parser("init"); a.add_argument("--run-dir",required=True); a.add_argument("--run-id",required=True); a.add_argument("--cwd",type=Path); a.add_argument("--config",type=Path); a.add_argument("--token-profile",choices=["low","low-token","efficient","strict","from-config"]); a.add_argument("--low-token",action="store_true"); a.add_argument("--output-style",choices=["standard","terse","caveman","from-config"],default=None); a.add_argument("--caveman",action="store_true"); a.add_argument("--communication-style",choices=["plain","technical","from-config"],default=None); a.add_argument("--goal-mode",action="store_true")
     a=sp.add_parser("show"); a.add_argument("--run-dir",required=True)
     a=sp.add_parser("transition"); a.add_argument("--run-dir",required=True); a.add_argument("--phase",required=True); a.add_argument("--status"); a.add_argument("--cycle",type=int); a.add_argument("--require-evidence",action="store_true")
     a=sp.add_parser("sync-usage"); a.add_argument("--run-dir",required=True)
@@ -426,6 +468,8 @@ def main():
     a=sp.add_parser("spec-resolve"); a.add_argument("--run-dir",required=True); a.add_argument("--answers-file",required=True)
     a=sp.add_parser("human-block"); a.add_argument("--run-dir",required=True); a.add_argument("--code",default="HUMAN_INPUT_REQUIRED"); a.add_argument("--message",required=True); a.add_argument("--questions-file")
     a=sp.add_parser("human-resolve"); a.add_argument("--run-dir",required=True); a.add_argument("--answers-file"); a.add_argument("--response",default="")
+    a=sp.add_parser("quota-block"); a.add_argument("--run-dir",required=True); a.add_argument("--provider",default="unknown"); a.add_argument("--message",default="Provider token or API quota exhausted")
+    a=sp.add_parser("quota-resolve"); a.add_argument("--run-dir",required=True)
     a=sp.add_parser("issue-preflight"); a.add_argument("--run-dir",required=True); a.add_argument("--report",required=True)
     a=sp.add_parser("plan-await"); a.add_argument("--run-dir",required=True); a.add_argument("--plan",required=True); a.add_argument("--auto",action="store_true")
     a=sp.add_parser("plan-approve"); a.add_argument("--run-dir",required=True); a.add_argument("--approved-by",default="user")
@@ -441,7 +485,7 @@ def main():
     if args.cmd=="init":
         tp_arg="low" if args.low_token else args.token_profile
         os_arg="caveman" if args.caveman else args.output_style
-        d=init(run,args.run_id,cwd=args.cwd,config_path=args.config,token_profile=tp_arg,output_style=os_arg)
+        d=init(run,args.run_id,cwd=args.cwd,config_path=args.config,token_profile=tp_arg,output_style=os_arg,communication_style=args.communication_style,goal_mode=args.goal_mode)
         print(json.dumps(d,indent=2))
         return 0
     if not p.exists():
@@ -539,6 +583,12 @@ def main():
                 else:
                     answers=raw
         human_resolve(d,answers,response)
+
+    elif args.cmd=="quota-block":
+        quota_block(d,args.provider,args.message)
+
+    elif args.cmd=="quota-resolve":
+        quota_resolve(d)
 
     elif args.cmd=="issue-preflight":
         report=read_json_file(args.report)

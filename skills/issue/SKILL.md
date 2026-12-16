@@ -10,7 +10,7 @@ This is the GitHub-specific front door to the shared Gearbox engineering loop. R
 
 - `references/control-plane.md` for the hard parent/worker execution boundary;
 - `references/engineering-loop.md` for convergence and repair-cycle semantics;
-- `references/spec-clarification.md` for the no-invented-product-semantics gate;
+- `references/spec-clarification.md` and `references/plain-language.md` for decision-completeness and plain-language user interaction;
 - `references/engineering-rules.md` for global safety/quality rules;
 - `references/token-efficiency.md`, `references/model-routing.md`, `references/state-machine.md`, `references/evidence-ledger.md`, and `references/risk-budget-policy.md` for context/review budgets;
 - `references/pr-reporting.md` for the final PR contract.

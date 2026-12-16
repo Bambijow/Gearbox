@@ -8,7 +8,7 @@ argument-hint: "[spec path, issue, or request]"
 
 Create a plan another capable worker can execute without rediscovering architecture.
 
-Read `.gearbox/config.md`, repository instructions, the accepted request/spec, relevant code/tests, and only needed pointers. Apply `references/planning-contract.md`, `references/domain-modeling.md`, `references/frontier-scheduling.md`, `references/delegation-gate.md`, and `references/orchestration-compilation.md`.
+Read `.gearbox/config.md`, repository instructions, the accepted request/spec, relevant code/tests, and only needed pointers. Apply `references/planning-contract.md`, `references/plain-language.md`, `references/domain-modeling.md`, `references/frontier-scheduling.md`, `references/delegation-gate.md`, and `references/orchestration-compilation.md`.
 
 Use fresh `design-proposer` judgment only for a hard-to-reverse shared seam with materially different valid designs. Do not buy discovery agents to summarize context already available.
 

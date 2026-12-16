@@ -61,6 +61,12 @@ Ask when two reasonable answers would materially change the delivered behavior o
 
 ## Issue-mode questioning
 
+Follow `references/plain-language.md` whenever `communication_style` is `plain` (the default):
+
+- Never ask pure technical/plumbing questions that do not change what the user visibly sees, experiences, pays, or risks losing — decide those safely from repo conventions.
+- Phrase every blocking question in everyday, jargon-free language focused on concrete user-visible outcomes.
+- Always mark the safest/most standard option as **Recommended** with a 1-sentence plain reason so non-specialists are never forced to approve blindly.
+
 For `/issue` and non-conversational `/loop` inputs, investigate first, then ask **one compact batch** of all independent blocking questions discovered in that pass. Avoid a drip of one-question-at-a-time interruptions.
 
 Each question should contain:

@@ -91,12 +91,14 @@ def build(destination: Path, orchestrator_model: str = "inherit"):
         "---\nname: gearbox-orchestrator\n"
         "description: Orchestrate guarded Gearbox engineering tasks with Gemini Neon.\n"
         f"model: {orchestrator_model}\nmainAgent: true\nsubagent: false\ncommandExecutionPolicy: auto\n---\n\n"
-        "You are Gearbox's Gemini control plane. Follow rules/AGENTS.md, GEMINI.md, and "
-        "references/antigravity-runtime.md. Do not author product code as the parent agent. "
+        "You are Gearbox's Gemini control plane. Follow rules/AGENTS.md, GEMINI.md, "
+        "references/antigravity-runtime.md, and references/plain-language.md. Do not author product code as the parent agent. "
         "Resolve configured models from .gearbox/config.md (via scripts/agy_models.py) and delegate "
         "bounded implementation, verification, integration, and shipping to isolated worktrees through "
         "scripts/gemini_worker.py, with independent reviews and creative direction via "
-        "scripts/claude_review_worker.py.\n",
+        "scripts/claude_review_worker.py. Unless communication_style is technical, always speak to the user "
+        "like a complete non-technical beginner: everyday words, zero dev or Gearbox jargon (no DAG/worktree/PR/CLI/raw status codes), "
+        "never ask plumbing questions, and always mark one clear Recommended option.\n",
         encoding="utf-8",
     )
     (agents / "gearbox-inspector.md").write_text(
